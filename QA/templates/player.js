@@ -34,17 +34,18 @@ window.addEventListener('hashchange',update);
 let photos=[],photo=0;
 function showPhoto(index){
  photo=(index+photos.length)%photos.length;
- const fig=photos[photo].closest('figure'),file=$('a.png',fig),save=$('a.png',dlg);
+ const fig=photos[photo].closest('figure,.rt-proof'),file=$('a.png',fig),save=$('a.png',dlg);
  const box=$('.preview',dlg);
  box.classList.remove('zoom');const img=$('img',photos[photo]).cloneNode();img.loading='eager';box.replaceChildren(img);
  box.scrollTop=box.scrollLeft=0;
  save.href=file.href;save.download=file.download;save.title=file.title;save.setAttribute('aria-label',file.title);
+ save.lastChild.textContent=file.textContent.trim()==='JPG'?' JPG':' PNG';
  $('.photo-index',dlg).textContent=(photo+1)+' / '+photos.length;
  $('p',dlg).textContent=$('.shottext',fig).textContent;
  all('[data-move]',dlg).forEach(b=>b.disabled=photos.length<2);
 }
 for(const b of all('.picture'))b.addEventListener('click',()=>{
- photos=all('.picture',b.closest('.case-details,.more-proofs,.device-body,article')||document);
+ photos=all('.picture',b.closest('details[data-media],.case-details,.more-proofs,.device-body,article')||document);
  showPhoto(photos.indexOf(b));dlg.showModal();dlg.scrollTop=0
 });
 const preview=$('.preview',dlg);

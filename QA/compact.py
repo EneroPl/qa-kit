@@ -5,6 +5,8 @@ def clean_text(s):return ' '.join(s.split())
 def num(row):return str(int(row['id'].split('-')[-1])).zfill(2)
 def coverage(d,r):
  part=el('<div class="scoped-grid"></div>')
+ if any(t['bug']==r['id'] for t in d['retests']):
+  E.SubElement(part,'h4').text='Первичная проверка · '+human_date(d.get('initialDate') or d['date'])
  part.append(el('<div class="m-head"><span>Окружение</span><span>Баг</span><span>Наблюдение</span></div>'))
  rows=r.get('observations',{})
  for key,label in d['platforms'].items():
@@ -24,21 +26,148 @@ def coverage(d,r):
   part.append(item)
  return part
 
-def timeline(d,r):
+def media_summary(label,count):
+ summary=el('<summary></summary>')
+ summary.append(icon('photo'))
+ E.SubElement(summary,'span').text=label
+ E.SubElement(summary,'span',{'class':'media-count'}).text=str(count)
+ summary.append(icon('down'))
+ return summary
+
+def media_fold(label,count):
+ block=el('<details data-media=""></details>')
+ block.append(media_summary(label,count))
+ return block
+
+def media_label(images,videos):
+ if images and videos:return 'Скриншоты и видео'
+ if videos:return 'Видео'
+ return 'Скриншот' if images==1 else 'Скриншоты'
+
+def fold_media(root):
+ # Preserve the order of consecutive galleries and the preceding image pair used by imported overlays.
+ def media(node):
+  return node is not None and bool({'gallery','film','diff'} & set(node.get('class','').split()))
+ def counts(group):
+  images=len(group.xpath('.//button[contains(@class,"picture")]'))
+  videos=len(group.xpath('.//figure[contains(@class,"film")]'))
+  return images,videos
+ for part in root.xpath('.//details[@class="more-proofs"]'):
+  part.set('data-media','')
+  part.replace(part[0],media_summary(part[0].text_content(),sum(counts(part))))
+ for item in root.xpath('.//div[contains(@class,"gallery")] | .//figure[contains(@class,"film")]'):
+  if not media(item) or item.xpath('ancestor::details[@data-media]'):continue
+  group=el('<details data-media=""></details>')
+  heading=item.getprevious()
+  item.addprevious(group)
+  while media(item):
+   following=item.getnext()
+   group.append(item)
+   item=following
+  images,videos=counts(group)
+  label=media_label(images,videos)
+  if heading is not None and heading.tag=='h4' and not len(heading) and not heading.attrib:
+   label=heading.text_content().strip() or label
+   heading.getparent().remove(heading)
+  group.insert(0,media_summary(label,images+videos))
+
+def retest_time(row):
+ value=dt.datetime.fromisoformat(row['time'].replace('Z','+00:00'))
+ return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+
+def retest_rows(d,r):
+ # A later result for one device must not override results for other clients.
+ history=[t for t in d['retests'] if t['bug']==r['id']]
+ history.sort(key=retest_time)
+ latest={t['platform']:t for t in history}
+ platforms=set(r['platforms']) | set(latest)
+ platforms.update(k for k,o in r.get('observations',{}).items() if o.get('state')=='fail')
+ current={key:latest.get(key) for key in d['platforms'] if key in platforms}
+ previous=[t for t in reversed(history) if t is not latest[t['platform']]]
+ return current,previous
+
+def badge(status,detail=''):
+ tone={'Исправлен':'pass','Повторяется':'fail','Повторно открыт':'fail','Частично исправлен':'partial',
+       'Заблокирован':'blocked','Не проверен':'unknown','Без ретеста':'clock'}[status]
+ tag=el('<span class="rt-badge '+tone+'"></span>')
+ tag.append(icon(tone));tag[0].tail=status
+ if detail:E.SubElement(tag,'span').text=detail
+ return tag
+
+def retest_link(b,current):
+ info=cls(b,'bug-label')
+ if not any(current.values()):
+  info.append(badge('Без ретеста'))
+  return
+ grouped={}
+ for key,row in current.items():
+  grouped.setdefault(row['status'] if row else 'Без ретеста',[]).append(NAMES[key][0])
+ button=E.SubElement(info,'button',{'type':'button','class':'rt-link','aria-controls':b.get('id')+'-history',
+       'title':'Открыть результаты ретеста по платформам'})
+ for status,labels in grouped.items():
+  button.append(badge(status,', '.join(labels) if len(grouped)>1 else ''))
+ dates={human_date(x['time'][:10]) for x in current.values() if x}
+ caption=E.SubElement(button,'span',{'class':'rt-caption'})
+ caption.text='Ретест'+(' · '+next(iter(dates)) if len(dates)==1 else '')
+ caption.append(icon('next'))
+
+def retest_proofs(row):
+ # The original files already live in the registry. Resolve their URLs only when opened.
+ files=row['proof']
+ images=sum(f['src'].startswith('data:image/') for f in files)
+ panel=media_fold(media_label(images,len(files)-images),len(files))
+ grid=E.SubElement(panel,'div',{'class':'rt-files','data-entry':row['uid']})
+ for f in files:
+  name=f['name']
+  item=E.SubElement(grid,'div',{'class':'rt-proof'})
+  if f['src'].startswith('data:image/'):
+   fmt='JPG' if f['src'].startswith('data:image/jpeg') else 'PNG'
+   button=E.SubElement(item,'button',{'class':'picture','type':'button','aria-label':'Увеличить '+name})
+   E.SubElement(button,'img',alt=name,decoding='async')
+  else:
+   fmt='MP4'
+   E.SubElement(item,'video',controls='',playsinline='',preload='none')
+  bar=E.SubElement(item,'div',{'class':'rt-file-caption'})
+  E.SubElement(bar,'span',{'class':'shottext'}).text=name
+  E.SubElement(bar,'a',{'download':name,'class':'save' if fmt=='MP4' else 'png','title':'Скачать '+name}).text=fmt
+ return panel
+
+def timeline(d,r,current,previous):
  container=el('<div class="records11"></div>')
- rows=sorted([x for x in d['retests'] if x['bug']==r['id']],key=lambda x:x['time'],reverse=True)
- if not rows:container.append(el('<p class="zero11">После первичной проверки ретестов не было.</p>'))
- for x in rows:
-  date=dt.datetime.fromisoformat(x['time'].replace('Z','+00:00')).strftime('%d.%m.%Y · %H:%M')
-  line=el(f'<section><h4>{h(x["status"])}</h4><p class="small11">{date} · {h(d["platforms"][x["platform"]])} · {h(x["build"])}</p><p>{h(x["note"])}</p></section>')
-  for f in x.get('proof',[]):
-   s=h(f['src']);name=h(f['name'])
-   line.append(el(('<img src="'+s+'" alt="Снимок ретеста">' if s.startswith('data:image/') else '<video controls preload="metadata" src="'+s+'"></video>')))
-   line.append(el('<a download="'+name+'" href="'+s+'">Скачать '+name+'</a>'))
-  container.append(line)
- initial=el('<section><h4>Первичная проверка</h4><p class="small11">'+h(d['date'])+(' · '+h(d['branch']) if d.get('branch') and d['branch']!='Не подтверждена' else '')+'</p><p>'+h(r['summary'])+'</p></section>')
- initial.append(el('<p>'+h(r['variants']['all']['reproduced'])+'</p>'))
- container.append(initial)
+ def build_label(value):
+  return value if re.match(r'сборка\b',value,re.I) else 'Сборка · '+value
+ rows=[t for t in current.values() if t]
+ builds={x['build'] for x in rows}
+ heading=E.SubElement(container,'div',{'class':'rt-heading'})
+ E.SubElement(heading,'h4').text='Последний результат по платформам'
+ if len(builds)==1:E.SubElement(heading,'span').text=build_label(next(iter(builds)))
+ def entry(key,x,older=False):
+  line=el('<section class="rt-row"></section>')
+  meta=E.SubElement(line,'div',{'class':'rt-meta'})
+  E.SubElement(meta,'h4').text=d['platforms'][key]
+  detail=E.SubElement(line,'div',{'class':'rt-detail'})
+  if x is None:
+   detail.append(badge('Без ретеста'))
+   return line
+  E.SubElement(meta,'time',datetime=x['time']).text=retest_time(x).strftime('%d.%m.%Y · %H:%M')
+  if older or len(builds)>1:E.SubElement(meta,'span').text=build_label(x['build'])
+  detail.append(badge(x['status']))
+  if not older:
+   last=next((t for t in previous if t['platform']==key),None)
+   if last and last['status']!=x['status']:
+    E.SubElement(detail,'span',{'class':'rt-prior'}).text='Было «'+last['status']+'»'
+  if x['note']:E.SubElement(detail,'p').text=x['note']
+  if x.get('proof'):detail.append(retest_proofs(x))
+  return line
+ for key,row in current.items():container.append(entry(key,row))
+ if previous:
+  earlier=E.SubElement(container,'details',{'class':'rt-earlier'})
+  E.SubElement(earlier,'summary').text='Предыдущие результаты · '+str(len(previous))
+  for row in previous:earlier.append(entry(row['platform'],row,True))
+ initial=E.SubElement(container,'details',{'class':'rt-initial'})
+ E.SubElement(initial,'summary').text='Первичная проверка · '+human_date(d.get('initialDate') or d['date'])
+ E.SubElement(initial,'p').text=r['summary']
+ E.SubElement(initial,'p').text=r['variants']['all']['reproduced']
  return container
 
 def regression(d,r,c):
@@ -56,6 +185,9 @@ def visual(d,r,pairs):
    part=el(f'<section data-first="{int(v["ref"])}" data-second="{int(v["actual"])}" class="pair11" data-compare="'+str(v['idx'])+'"><h4>'+h(v['title'])+' · '+h(v.get('design',''))+'</h4></section>')
    part.append(el('<div class="boards11">'+''.join('<div><b>'+label+'</b><div><canvas aria-label="'+label+'"></canvas></div></div>' for label in [h(v.get("refLabel","Макет")),h(d['branch'] if d.get('branch') and d['branch']!='Не подтверждена' else 'Интерфейс'),'Разница'])+'</div>'))
    part.append(el('<div class="bar11"><label>Порог RGB <output>24</output> <input type="range" min="0" max="255" value="24"></label><label><input type="checkbox"> Наложение</label><label hidden>Доля интерфейса <input type="range" min="0" max="100" value="50"></label><button type="button">Сбросить</button></div>'))
+   fold=media_fold('Сравнить снимки',2)
+   fold.extend([part[1],part[2]])
+   part.append(fold)
    part.append(el(f'<div class="score11" aria-live="polite">{v["changed"]} из {v["total"]} пикселей выше порога 24</div>'))
    part.append(el('<p>'+h(v.get('note',''))+'</p>'))
    part.append(el(f'<div class="shot-refs"><a href="#shot-{v["ref"]}">{h(v.get("refLabel","Макет"))} · {v["ref"]}</a><a href="#shot-{v["actual"]}">Интерфейс · {v["actual"]}</a></div>'))
@@ -67,6 +199,8 @@ def visual(d,r,pairs):
   box=el('<div class="sample11"><div></div></div>')
   for n,label in zip(config['shots'],['Макет','Интерфейс']):
    box[0].append(el(f'<a href="#shot-{n}">{label} · {n}<img alt="{label}" data-photo="{int(n)}"></a>'))
+  fold=media_fold('Сравнить снимки',2)
+  fold.append(box[0]);box.append(fold)
   box.append(el('<p>'+h(config['note'])+'</p>'))
   return box
 
@@ -108,7 +242,10 @@ def card(d,r,report):
    pair[key]=hashes.get(d['evidence'][screen(d,pair[key])]['sha256'],pair[key])
  cmp=visual(d,r,pairs)
  if cmp is not None:tab('pixels','Сравнение',cmp,True)
- if any(t['bug']==r['id'] for t in d['retests']):tab('history','Ретесты',timeline(d,r),True)
+ if d['retests']:
+  current,previous=retest_rows(d,r)
+  retest_link(b,current)
+  if any(current.values()):tab('history','Ретесты',timeline(d,r,current,previous),True)
  tab('regress','Регресс',regression(d,r,c),True)
  b.set('data-view','web' if dual else 'details')
  return b
@@ -137,6 +274,7 @@ def icon(kind):
   'note':'M12 6v7m0 5v.2','blocked':'M5 5l14 14M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0',
   'open':'M6 18 18 6M7 6h11v11','next':'m9 5 7 7-7 7','prev':'m15 5-7 7 7 7',
   'down':'m5 9 7 7 7-7','copy':'M9 9h11v11H9zM5 15H4V4h11v1',
+  'photo':'M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2ZM3 16l5-5 5 5 3-3 5 5M17 9a1.5 1.5 0 1 1-3 0 1.5 1.5 0 0 1 3 0',
   'attachment':'M20 11 11 20a6 6 0 1 1-8-8l10-10a4 4 0 0 1 6 6L9 18a2 2 0 1 1-3-3l9-9',
   'eye':'M2 12Q12 -3 22 12Q12 27 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0','clock':'M12 6v6l4 2M21 12a9 9 0 1 0-18 0 9 9 0 0 0 18 0',
  }
@@ -366,10 +504,6 @@ def structure(d,report,run,ver):
    info=cls(b,'bug-label')
    risk=risks.get(row['anchor'])
    if risk and clean_text(risk)!=clean_text(row['title']):E.SubElement(info,'p',{'class':'bug-impact'}).text=risk
-   history=[t for t in d.get('retests',[]) if t['bug']==row['id']]
-   if history:
-    t=max(history,key=lambda x:x['time'])
-    E.SubElement(info,'small').text='Последний ретест · '+human_date(t['time'][:10])+' · '+d['platforms'][t['platform']]+' · '+t['status']
    root.append(b)
  questions=list(d.get('questions',[]))
  for legacy in d.get('sections',{}).values():
@@ -435,6 +569,7 @@ def page_compact(d,ver,report,run):
  src=controls(d,'full.html')
  root,nav=structure(d,report,run,ver)
  getdata=prepare_assets(d,root)
+ fold_media(root)
  reduced=[{key:r[key] for key in ('id','anchor','title','criterion','priority','severity','platforms','summary','attachments','visual','incidental','technical') if key in r} for r in d['issues']]
  payload={k:d.get(k) for k in ['task','title','release','date','branch','frontend','backend','checks','platforms','retests']}
  payload.update(issues=reduced,comparisons=report,version=ver,full=True,cases=list(cases(d)),statuses=STATUSES,auto=run)

@@ -9,6 +9,35 @@ def invoke(*args,bad=False):
  if (r.returncode!=0)!=bad:raise AssertionError(str(args)+r.stdout+r.stderr)
 def write(d):
  f=tmp/'data.json';f.write_text(json.dumps(d,ensure_ascii=False),encoding='utf8');return str(f)
+
+def check_retest_view():
+ # A newer event on one client must not mark the entire bug as fixed.
+ sys.path.insert(0,str(P))
+ from compact import retest_rows,retest_link,timeline,fold_media,el
+ issue=dict(id='T-1',platforms=['pc','mobile','a14'],summary='Первичный факт',variants={'all':dict(reproduced='Повторяется')})
+ def entry(key,status,when):
+  return dict(platform=key,bug='T-1',status=status,time=when,build='T',note='Тест')
+ records=[entry('pc','Повторяется','2026-01-08T12:00:00+03:00'),
+          entry('pc','Исправлен','2026-01-08T10:00:00Z'),
+          entry('mobile','Заблокирован','2026-01-08T11:00:00Z')]
+ data=dict(initialDate='2026-01-01',date='2026-01-08',platforms={'pc':'ПК','mobile':'Веб','a14':'Android 14'},retests=records)
+ current,older=retest_rows(data,issue)
+ assert older==records[:1] and current=={'pc':records[1],'mobile':records[2],'a14':None}
+ card=el('<article id="demo"><div class="bug-label"></div></article>')
+ retest_link(card,current)
+ assert [x.text for x in card.xpath('.//*[@class="rt-badge pass"]/span')]==['ПК']
+ assert 'Заблокирован' in card.text_content() and 'Без ретеста' in card.text_content()
+ panel=timeline(data,issue,current,older)
+ assert len(panel.xpath('./section'))==3 and 'Было «Повторяется»' in panel.text_content()
+ assert '01.01.2026' in panel.findtext('./details[@class="rt-initial"]/summary')
+ assert len(panel.xpath('./details[@class="rt-earlier" and not(@open)]/section'))==1
+ # Historical templates keep paired galleries and overlay controls adjacent.
+ legacy=el('<main><h4>Телефон</h4><div class="gallery pair phones"><button class="picture"></button></div><details class="diff"></details><figure class="film"></figure></main>')
+ fold_media(legacy)
+ assert legacy.xpath('./details[@data-media and not(@open)]/summary/span/text()')==['Телефон','2']
+ assert legacy.xpath('.//details[@class="diff"]/preceding-sibling::*[1][contains(@class,"gallery")]')
+
+check_retest_view()
 with tempfile.TemporaryDirectory() as folder:
  tmp=Path(folder)
  for f in ['qa.py','history.py','build.py','compact.py','diagnostics.py']:shutil.copy2(P/f,tmp/f)
@@ -138,7 +167,7 @@ with tempfile.TemporaryDirectory() as folder:
  page=html.fromstring(target.read_text('utf8'))
  assert page.xpath('//*[@class="case-details"]//figure/@id')==['shot-13','shot-14']
  assert not page.xpath('//*[@id="media" or @class="album" or @class="print" or @class="full-md" or contains(@class,"zip-")]')
- assert page.xpath('//*[@id="b1-web"]/*[@class="gallery"][1]/figure/@id')==['shot-11','shot-15','shot-16']
+ assert page.xpath('//*[@id="b1-web"]/details[@data-media]/*[@class="gallery"][1]/figure/@id')==['shot-11','shot-15','shot-16']
  assert not page.xpath('//nav/a[@href="#media"]')
  other=dict(c,id='C-2',proofFiles=shots[:1])
  invoke('build','--task',k,'--file',write(dict(checks=[dict(c,proofFiles=shots[:1]),other])))

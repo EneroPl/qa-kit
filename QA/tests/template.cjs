@@ -35,8 +35,39 @@ const assert=require('node:assert/strict'),path=require('node:path')
     const check=(ok,msg)=>{if(!ok)problems.push(msg)}
     check(window.QAtools,'Missing JS')
     check(one('#overview'),'QA')
-    if(cards.length)one('#fold-all').click()
     const db=JSON.parse(one('#registry').textContent)
+    const tick=()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))
+    const expand=async group=>{
+      check(group?.matches('details[data-media]:not([open])'),'media initially folded')
+      one('summary',group).click()
+      await tick()
+      check(group.open,'media expanded')
+    }
+    check(!one('main details[data-media][open]'),'default media visibility')
+    for(const img of all('main img,main canvas'))check(img.closest('details[data-media]'),'missing disclosure')
+    if(db.retests.length){
+      const card=one('#b1'),pill=one('.rt-link',card)
+      check(card.classList.contains('closed')&&pill.offsetWidth,'status on closed card')
+      check(one('.pass',pill)?.textContent.includes('ПК')&&one('.fail',pill)?.textContent.includes('Android 14'),'device statuses')
+      check(one('#b2 .rt-badge.clock')?.textContent==='Без ретеста','unverified issue')
+      pill.click()
+      check(!card.classList.contains('closed')&&one('[role=tab][aria-selected=true]',card).dataset.view==='history','jump to retest')
+      const panel=one('.records11',card)
+      check(all(':scope > .rt-row',panel).length===2&&!one('.rt-initial',panel).open,'latest rows')
+      const group=one('details[data-media]',panel)
+      check(!one('img',group).hasAttribute('src'),'evidence loaded before expansion')
+      await expand(group)
+      const img=one('.picture img',group)
+      await img.decode()
+      check(img.offsetWidth&&one('a[download]',group).href===img.src&&one('.copy-png',group),'retest attachment')
+      one('.picture',group).click()
+      check(one('#viewer').open&&one('#viewer .png').download===one('a[download]',group).download,'retest viewer')
+      one('#viewer .close-photo').click()
+      one('summary',group).click()
+      check(!group.open,'close proof')
+      one('.fold',card).click()
+    }
+    if(cards.length)one('#fold-all').click()
     if(db.task==='PC'){
       check(one('#platform-filter').parentElement.hidden,'single client filter')
       check(all('thead th[data-platform]').map(t=>t.dataset.platform).join()==='pc','pc-only')
@@ -69,6 +100,8 @@ const assert=require('node:assert/strict'),path=require('node:path')
     const photos=rowWithProof?all('.picture',rowWithProof):[]
     if(rowWithProof){
       one('.scenario button',rowWithProof).click()
+      const group=photos[0].closest('details')
+      await expand(group)
       check(photos[0].getClientRects().length,'inline media')
     }
     if(photos.length>1){
@@ -79,11 +112,14 @@ const assert=require('node:assert/strict'),path=require('node:path')
       one('#viewer .close-photo').click()
     }
 
-    if(rowWithProof)one('.scenario button',rowWithProof).click()
+    if(rowWithProof){
+      photos[0].closest('details').open=false
+      one('.scenario button',rowWithProof).click()
+    }
     for(const link of all('.shared-file')){
       link.click()
       await new Promise(r=>requestAnimationFrame(r))
-      check(one(link.hash)?.offsetWidth,'hidden proof '+link.hash)
+      check(one(link.hash)?.offsetWidth&&one(link.hash).closest('details').open,'hidden proof '+link.hash)
     }
     let options=0,features=0
     for(const b of cards){
@@ -92,7 +128,7 @@ const assert=require('node:assert/strict'),path=require('node:path')
       check(scope.value==='all','scope')
       for(const mode of b.classList.contains('dual')?['all','web','app']:['all']){
         scope.value=mode
-        const group=mode==='all'?b:one('.device-body[data-view="'+mode+'"]',b)
+        const group=mode==='all'?one('.main11',b):one('.device-body[data-view="'+mode+'"]',b)
         for(const image of [true,false])for(const movie of [true,false]){
           one('#pf-images').checked=image;one('#pf-video').checked=movie
           scope.dispatchEvent(new Event('change'))
@@ -102,6 +138,7 @@ const assert=require('node:assert/strict'),path=require('node:path')
           check(one('#pf-images').parentElement.hidden===!one('a.png[download]',group),'image control '+b.id)
           check(one('#pf-video').parentElement.hidden===!one('a.save[download]',group),'video control '+b.id)
           check(all('.pf-preview img').length===shots&&all('.pf-preview video').length===videos,'media '+b.id)
+          check(all('.pf-preview details[data-media]:not([open]) img').length===shots&&!html.includes('<details'),'preview only '+b.id)
           check(!/[(](фронт|бек|бэк)[)]/i.test(plain.split('\n')[0])&&!/color:(?!#000)/.test(html),'format '+b.id)
           check((shots||!plain.includes('Скриншот '))&&(videos||!plain.includes('Видео ')),'captions '+b.id)
           check(plain.includes('Фактический результат')&&plain.includes('Ожидаемый результат')&&plain.includes('Воспроизведение'),'fields '+b.id)
@@ -115,6 +152,7 @@ const assert=require('node:assert/strict'),path=require('node:path')
         features++
         for(const pair of all('.pair11',b)){
           if(tab.dataset.view!=='pixels')continue
+          await expand(one('details[data-media]',pair))
           for(let i=0;i<70&&pair.dataset.ready==='loading';i++)await new Promise(r=>setTimeout(r,40))
           const data=JSON.parse(one('#registry').textContent)
           check(Number(one('.score11',pair).dataset.count)===data.comparisons[+pair.dataset.compare].changed,'diff '+b.id)
@@ -122,7 +160,14 @@ const assert=require('node:assert/strict'),path=require('node:path')
       }
       one('[role=tab]',b).click()
     }
-    for(const a of all('figure a[download]'))check(a.href.startsWith('data:'),'download '+a.download)
+    for(const link of all('.shot-refs a[href^="#shot-"]')){
+      link.click();await tick()
+      const target=one(link.hash)
+      check(target.closest('details[data-media]').open&&target.offsetWidth,'jump to hidden shot')
+    }
+    for(const fold of all('main details[data-media]'))fold.open=true
+    await tick()
+    for(const a of all('figure a[download],.rt-proof a[download]'))check(a.href.startsWith('data:'),'download '+a.download)
     for(const img of all('main figure img[src]')){img.loading='eager';await img.decode();check(img.naturalWidth===+img.getAttribute('width'),'image width')}
     let clip=''
     Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{clip=text}}})

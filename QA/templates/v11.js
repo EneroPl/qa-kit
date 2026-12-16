@@ -1,7 +1,8 @@
 (()=>{
 'use strict';
 const $=(s,r=document)=>r.querySelector(s),all=(s,r=document)=>[...r.querySelectorAll(s)],id=s=>document.getElementById(s);
-const {task,version,comparisons}=JSON.parse($('#registry').textContent), api=window.QAtools, cards=all('article.bug');
+const {task,version,comparisons,retests}=JSON.parse($('#registry').textContent), api=window.QAtools, cards=all('article.bug');
+const proofs=new Map(retests.map(row=>[row.uid,row.proof]));
 const storage='yg-qa-fold-'+task+'-v'+version;
 let state={};
 try{state=JSON.parse(localStorage.getItem(storage)||'{}')||{}}catch{}
@@ -43,9 +44,25 @@ function choose(c,page,focus=false){
 }
 function prepare(c){
  if(c.dataset.page!=='pixels')return;
- for(const pic of all('img[data-photo]',c))if(!pic.hasAttribute('src'))pic.src=$('#shot-'+pic.dataset.photo+' img').src;
- for(const box of all('.pair11:not([data-ready])',c))compare(box)
+ for(const pic of all('details[open] img[data-photo]',c))if(!pic.hasAttribute('src'))pic.src=$('#shot-'+pic.dataset.photo+' img').src;
+ for(const box of all('.pair11:not([data-ready])',c))if($('details[open]',box))compare(box)
 }
+document.addEventListener('toggle',e=>{
+ const group=e.target;
+ if(!group.matches('details'))return;
+ if(!group.open){pause(group);return}
+ if(!group.hasAttribute('data-media'))return;
+ const grid=$('.rt-files',group);
+ if(grid&&!grid.dataset.ready){
+  const files=proofs.get(grid.dataset.entry);
+  for(const [i,item] of all('.rt-proof',grid).entries()){
+   $('img,video',item).src=$('a[download]',item).href=files[i].src
+  }
+  grid.dataset.ready='yes'
+ }
+ const card=group.closest('.bug');
+ if(card)prepare(card)
+},true);
 async function compare(box){
  box.dataset.ready='loading';
  const pair=comparisons[+box.dataset.compare], [x,y,w,h]=pair.boxA;
@@ -77,7 +94,13 @@ for(const c of cards){
  const item=state[c.id]||{};
  choose(c,item.page);fold(c,item.closed!==false);
  const title=$('.bug-title',c);
- title.onclick=e=>{if(e.target.closest('a,label,input'))return;fold(c,!$('.unfold',c).hidden);remember()};
+ title.onclick=e=>{
+  if(e.target.closest('a,label,input'))return;
+  if(e.target.closest('.rt-link')){
+   fold(c,false);choose(c,'history',true)
+  }else fold(c,!$('.unfold',c).hidden);
+  remember()
+ };
  const tabs=all('[role=tab]',c);
  for(const [n,t] of tabs.entries()){
   t.onclick=()=>{choose(c,t.dataset.view);remember()};

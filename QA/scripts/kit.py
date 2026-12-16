@@ -38,6 +38,22 @@ LEGACY = {
     MANUAL: '35433edf339575a2ce89e73376ba2d9725215e420bf449db2ffc18918ce1d798',
 }
 LEGACY['QA/' + MANUAL] = LEGACY[MANUAL]
+# Users who unpacked the ZIP manually have no installation state. Accept only
+# known original bytes when migrating their files to managed updates.
+UNPACKED_1_0 = {
+    MANUAL: '81428d7bb852eb2a0bdb904ad2d671156115dd850581b16049bc89e00a7eecc8',
+    'QA/compact.py': '48524e59ee4e802aeb68a72e00e7a693e275c384046217000ab51e496a2d04e1',
+    'QA/templates/actions.js': 'a6718b52e3bb81d4a354904d2ff154a74e29bc316ec2f2a12e22b1203a7a1f16',
+    'QA/templates/player.js': 'ff30fc11ae3d1633e2ebcd5bdd972220fe56ecc9a671233057531d90d60d3af9',
+    'QA/templates/v11.css': '364da69c395c68e5cba212d7f2d299c4b96bb3163f4e7da868b02ce7dc265779',
+    'QA/templates/v11.js': 'acbeb72082553c072407c1bf64a70622b4a3b1fbf33095aeb3cec0b18cf81afc',
+    'QA/tests/cli.py': '2b891179196b6b28b0d3544d6e529da80d61a172aec89daaf7d226405c106964',
+    'QA/tests/template.cjs': 'bee9b10db1f33241e675341bd1ef7f8e6738f7bcdafedc803fc972888d1158c1',
+    'QA/qa-acceptance/references/reporting.md': '38126665e2b4cfa88aa6e24bb859d14af1af7af01bbae7e35434fd49ce8109b6',
+    'QA/qa-acceptance/VERSION': '59854984853104df5c353e2f681a15fc7924742f9a2e468c29af248dce45ce03',
+    'QA/scripts/kit.py': 'd77e6bd353451af2104be1449327dceba57d5723af0936184ad0e3726233ee21',
+}
+UNPACKED_1_0['QA/' + MANUAL] = UNPACKED_1_0[MANUAL]
 
 
 def digest(data):
@@ -206,6 +222,8 @@ def manage(command, workspace, archive=None, release=None):
         expected = digest(old[name]) if name in old else None
         if not current and path.exists():
             expected = LEGACY.get(name)
+            if name in UNPACKED_1_0 and digest(read(path)) == UNPACKED_1_0[name]:
+                expected = UNPACKED_1_0[name]
         changes[path] = (expected, target)
         if name.startswith(SKILL):
             rel = name[len(SKILL):]

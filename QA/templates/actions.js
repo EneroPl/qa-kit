@@ -69,7 +69,19 @@ function render(){
  const reports=filtered.map(b=>compose(b,images.checked,videos.checked,s));
  current={title:reports.length>1?'Баги · '+reports.length:reports[0]?.title||'',html:reports.map(r=>r.html).join('<hr>'),plain:reports.map(r=>r.plain).join('\n\n————\n\n')};
  if(batch)$('#pf-label').textContent='Planfix · выбрано '+reports.length+' из '+cards.length;
+ // Only fold the preview. The clipboard and saved HTML keep the selected files and captions.
  area.innerHTML=current.html;area.scrollTop=0;
+ for(const file of all('img,video',area)){
+   const row=file.closest('p'),caption=row.nextElementSibling;
+   let group=row.previousElementSibling;
+   if(!group?.matches('details[data-media]')){
+     group=document.createElement('details');group.dataset.media='';
+     group.innerHTML='<summary>Вложения <span class="media-count"></span></summary>';
+     row.before(group)
+   }
+   group.append(row,caption);
+   $('.media-count',group).textContent=all('img,video',group).length
+ }
  const media=(!images.parentElement.hidden&&images.checked)||(!videos.parentElement.hidden&&videos.checked);
  hint().textContent=$('.pf-options',pf).hidden?'':media?mediaNote:'Вложения исключены вместе с подписями.';
 }
@@ -131,7 +143,7 @@ for(const b of bugs){
    };
  }
 }
-for(const a of all('.gallery a.png[download],dialog .dialoghead a.png')){
+for(const a of all('.gallery a.png[download],.rt-proof a.png[download],dialog .dialoghead a.png')){
  const zoom=!!a.closest('dialog'), btn=document.createElement('button');
  btn.type='button';btn.className='copy-png';
  btn.setAttribute('aria-label','Скопировать изображение в буфер'+(zoom?'':' · '+a.download));
@@ -144,7 +156,13 @@ for(const a of all('.gallery a.png[download],dialog .dialoghead a.png')){
  btn.onclick=async()=>{
     try{
        const data=Uint8Array.from(atob(a.href.split(',')[1]),c=>c.charCodeAt(0));
-       await navigator.clipboard.write([new ClipboardItem({'image/png':new Blob([data],{type:'image/png'})})]);
+       let png=new Blob([data],{type:'image/png'});
+       if(a.href.startsWith('data:image/jpeg')){
+         const img=await createImageBitmap(new Blob([data],{type:'image/jpeg'})),canvas=document.createElement('canvas');
+         canvas.width=img.width;canvas.height=img.height;canvas.getContext('2d').drawImage(img,0,0);img.close();
+         png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'))
+       }
+       await navigator.clipboard.write([new ClipboardItem({'image/png':png})]);
        if(zoom){btn.innerHTML='✓';setTimeout(()=>btn.innerHTML=icon,1650)}
        else notify('Скриншот скопирован. Вставьте его через Ctrl+V.');
        markCopied(btn);

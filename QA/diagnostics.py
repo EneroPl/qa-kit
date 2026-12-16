@@ -1,5 +1,4 @@
 """Short, local diagnostics. No browser, tracker, emulator or product is started."""
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -61,17 +60,14 @@ def local_ports(raw):
     return result
 
 
-def doctor(checkout, platforms, off, sdk=None, ports=None):
+def doctor(checkout, platforms, *, sdk=None, ports=None):
     tools = {name: bool(shutil.which(name)) for name in ['git', 'node']}
-    modules = {name: importlib.util.find_spec(name) is not None for name in ['lxml', 'PIL', 'numpy']}
-    result = {'python': sys.version.split()[0], 'modules': modules, 'tools': tools,
-              'frontend': checkout_state(Path(checkout).resolve()),
+    result = {'python': sys.version.split()[0], 'tools': tools,
               'platforms': list(platforms) if platforms else 'auto',
-              'planfix': 'отключён' if off else 'доступ не проверялся'}
-    backend = Path(checkout).resolve().parent / 'backend'
-    if backend.is_dir():
-        result['backend'] = checkout_state(backend)
-    if not platforms or set(platforms) & {'a14', 'a16'}:
+              'planfix': 'отключён'}
+    if checkout is not None:
+        result['frontend'] = checkout_state(Path(checkout).resolve())
+    if sdk or platforms and set(platforms) & {'a14', 'a16'}:
         result['android'] = android_tools(sdk)
     if ports:
         result['localhost'] = local_ports(ports)
@@ -110,4 +106,3 @@ def test_summary(doc):
     return {'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],
             'failed': doc['numFailedTests'], 'skipped': doc.get('numPendingTests', 0) + doc.get('numTodoTests', 0),
             'failedSuites': len(failures), 'firstFailures': failures[:5]}
-

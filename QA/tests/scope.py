@@ -1,121 +1,110 @@
-"""Portable CLI scenarios. All data, configuration and artifacts are synthetic."""
-import json
+"""Scope, consent and platform adapters. Never open a real credential store."""
+import ctypes
+from contextlib import redirect_stdout,redirect_stderr
+import io
 import os
+import json
 from pathlib import Path
-import shutil
-import subprocess
+import secrets
 import sys
-import tempfile
-from lxml import html
+from types import SimpleNamespace
+from unittest.mock import patch,Mock
 
-root = Path(__file__).resolve().parents[1]
-
-
-def run(*args, bad=False):
-    p = subprocess.run([sys.executable, 'qa.py', *args], cwd=work, env=env, capture_output=True,
-                       text=True, encoding='utf8', timeout=40)
-    assert (p.returncode != 0) == bad and 'Traceback' not in p.stderr, (args, p.stdout, p.stderr)
-    return p.stdout
-
-
-def load(name):
-    return json.loads((work/name).read_text('utf8'))
+sys.dont_write_bytecode=True
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+import qa
+import hub
+import history
+import mdreport as md
+import diagnostics
 
 
-def pack(**values):
-    (work/'input.json').write_text(json.dumps(values, ensure_ascii=False), 'utf8')
-    return 'input.json'
+def reject(fn,*args):
+    try:
+        fn(*args)
+    except qa.Problem as error:
+        assert dummy not in str(error)
+        return
+    raise AssertionError('Expected rejection')
 
 
-def build(key, data=None, *options, bad=False):
-    args = ['build', '--html', '--task', key, *options]
-    if data is not None:
-        args.extend(['--file', pack(**data)])
-    run(*args, bad=bad)
-    if not bad:
-        return html.fromstring(next((work/'Отчёты').glob(f'{key} — */{key}-Report.html')).read_text('utf8'))
+with patch.dict(os.environ,{},clear=True):
+    assert hub.configured_url()=='https://48.102.180.57'
+    os.environ['QA_HUB_URL']='https://example.invalid:8443/'
+    assert hub.configured_url()=='https://example.invalid:8443'
+dummy=secrets.token_urlsafe(35)
+url='https://example.invalid:9443'
+target='QA Hub Codex:'+url
+for invalid in ('https://example.invalid/path','https://other@example.invalid','http://localhost','https://x#y','https://x?z'):
+    reject(hub.origin,invalid)
+# Verify explicit provider selection even when another keyring is configured.
+for platform,module in [('darwin','keyring.backends.macOS'),('linux','keyring.backends.SecretService')]:
+    store={}
+    class Fake:
+        def get_password(self,service,user):
+            return store.get((service,user))
+        def set_password(self,service,user,key):
+            store[service,user]=key
+    with patch.object(sys,'platform',platform),patch.dict(sys.modules,{module:SimpleNamespace(Keyring=Fake)}):
+        capture=io.StringIO()
+        with redirect_stdout(capture),redirect_stderr(capture):
+            hub.keychain(target,dummy)
+        assert dummy not in capture.getvalue() and store.get((target,'Codex'))==dummy
+        assert hub.read_credential(url)==dummy
+        reject(hub.read_credential,'https://example.invalid')
+        reject(hub.read_credential,'https://other.invalid:9443')
 
+# Windows reads an exact-size UTF-16LE blob, then frees the native allocation.
+raw=dummy.encode('utf-16-le')
+blob=ctypes.create_string_buffer(raw)
+cred=hub.Credential(Type=1,TargetName=target,CredentialBlobSize=len(raw),
+                    CredentialBlob=ctypes.cast(blob,ctypes.c_void_p))
+api=Mock()
+def read(name,kind,flags,out):
+    assert name==target and kind==1 and flags==0
+    ctypes.cast(out,ctypes.POINTER(ctypes.POINTER(hub.Credential)))[0]=ctypes.pointer(cred)
+    return True
+api.CredReadW.side_effect=read
+def write(item,flags):
+    c=ctypes.cast(item,ctypes.POINTER(hub.Credential)).contents
+    assert c.Type==1 and c.TargetName==target and c.CredentialBlobSize==len(raw)
+    assert ctypes.string_at(c.CredentialBlob,c.CredentialBlobSize)==raw
+    return True
+api.CredWriteW.side_effect=write
+with patch.object(ctypes,'WinDLL',return_value=api,create=True):
+    hub.windows_credential(target,dummy)
+    assert hub.windows_credential(target)==dummy
+    api.CredReadW.side_effect=None
+    api.CredReadW.return_value=False
+    with patch.object(ctypes,'get_last_error',return_value=1168,create=True):
+        assert hub.windows_credential(target) is None
+    with patch.object(ctypes,'get_last_error',return_value=5,create=True):
+        reject(hub.windows_credential,target)
+    api.CredReadW.side_effect=read
+    cred.TargetName='different'
+    reject(hub.windows_credential,target)
+    assert api.CredFree.call_count==2
 
-def targets(key):
-    return [c['platforms'] for c in load('regression/index.json')['cases'] if c['task'] == key]
-
-
-with tempfile.TemporaryDirectory() as directory:
-    work = Path(directory)/'QA'
-    work.mkdir()
-    for item in ('qa.py', 'diagnostics.py', 'build.py', 'history.py', 'compact.py', 'mdreport.py'):
-        shutil.copyfile(root/item, work/item)
-    for item in ('examples', 'templates'):
-        shutil.copytree(root/item, work/item)
-    env = {k: v for k,v in os.environ.items() if k.upper() in ('SYSTEMROOT', 'WINDIR', 'USERPROFILE', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA')}
-    env.update(PYTHONUTF8='1', PATH=str(Path(sys.executable).parent))
-    profile = json.loads(run('doctor', '--platforms', 'pc', '--no-planfix'))
-    assert 'android' not in profile and profile['planfix']=='отключён'
-    assert not json.loads(run('doctor', '--platforms', 'a14', '--sdk', 'absent'))['android']['adb']
-    run('doctor', '--ports', '65536', bad=True)
-    log = work/'log.txt'
-    log.write_text('ok\nFAIL hidden-token\nwarning\nerror\n','utf8')
-    result = run('summary', '--file', log.name)
-    assert 'hidden-token' not in result and json.loads(result)['markers']['error']['firstLines']==[2,4]
-    report = pack(numTotalTests=2,numPassedTests=0,numFailedTests=1,numPendingTests=1,
-                  testResults=[dict(name='unit.test.ts',assertionResults=[dict(status='failed')])])
-    summary = json.loads(run('summary','--file',report))
-    assert summary['skipped']==summary['failedSuites']==1 and summary['firstFailures'][0]['firstIndexes']==[0]
-    demo = load('examples/desktop.json')
-    check = demo['checks'][0]
-    run('init', '--task','WEB','--title','Только ПК','--no-planfix','--platforms','pc')
-    page = build('WEB',demo)
-    assert page.xpath('//thead//th/@data-platform')==['pc'] and targets('WEB')==[['pc']]
-    assert not page.xpath('//a[contains(@href,"planfix")]') and page.xpath('//*[@class="lead"]/text()')==[demo['summary']]
-    assert page.xpath('//*[@id="platform-filter"]/parent::*[@hidden]')
-    assert 'Planfix' not in page.xpath('//main')[0].text_content()
-    assert json.loads(run('status','--task','WEB'))['noPlanfix']
-    assert json.loads(run('doctor','--task','WEB'))['planfix']=='отключён'
-    run('plan','--task','WEB','--quick')
-    assert load('regression/task-WEB-quick.json')['cases'][0]['platforms']==['pc']
-    run('plan','--task','WEB','--platforms','mobile',bad=True)
-    old=load('tasks/WEB/results.json')
-    build('WEB',{'planfix':'https://example.planfix.ru/task/42'},bad=True)
-    build('WEB',{'checks':[dict(check,cells={'a16':check['cells']['pc']})]},bad=True)
-    run('import-run','--file',pack(schema='yg-regression-1',build='T',rows=[dict(id='WEB-C-01',platform='a16',status='pass')]),bad=True)
-    assert old==load('tasks/WEB/results.json')
-
-    # The same input without a platform option should not infer Android.
-    run('init','--task','AUTO','--title','Вывод из фактов')
-    build('AUTO',demo)
-    assert targets('AUTO')==[['pc']]
-    mobile=dict(check,id='M1',cells={'mobile':check['cells']['pc']})
-    page=build('AUTO',{'checks':[mobile]})
-    assert targets('AUTO')==[['pc'],['mobile']]
-    assert page.xpath('//thead//th/@data-platform')==['pc','mobile']
-    build('AUTO',None,'--platforms','pc',bad=True)
-    run('plan','--task','AUTO','--platforms','pc')
-    assert [v['platforms'] for v in load('regression/task-AUTO-full-pc.json')['cases']]==[['pc']]
-    assert targets('AUTO')==[['pc'],['mobile']]
-    run('init','--task','BAD','--title','Ошибка','--platforms','pc,pc',bad=True)
-    run('init','--task','BAD','--title','Ошибка','--platforms','ios',bad=True)
-
-    # Explicit scope retains required blocked/unknown columns and skips not applicable cases.
-    run('init','--task','FULL','--title','Полная матрица','--platforms','all')
-    cells={**check['cells'],'a14':dict(status='blocked',detail='Эмулятор недоступен'),
-           'mobile':dict(status='na',detail='Только ПК и приложение')}
-    page=build('FULL',dict(checks=[dict(check,cells=cells)]))
-    assert targets('FULL')==[['pc','a14','a16']]
-    assert page.xpath('//thead//th/@data-platform')==['pc','mobile','a14','a16']
-    assert page.xpath('//tr[@class="scenario"]/td/@data-state')==['pass','na','blocked','unknown']
-    assert json.loads(run('status','--task','FULL'))['pending']==1
-
-    # Previously stored snapshots must not leak after disabling the tracker.
-    ticket='https://example.planfix.ru/task/100'
-    run('init','--task','100','--title','Смена доступа','--planfix',ticket)
-    initial=dict(**demo,planfixInfo=dict(asOf='2026-01-01',summary='Старые сведения'),
-                 references=[['Старая ссылка',ticket],['Трекер','https://abc.planfix.ru/task/20'],['Макет','https://example.org/design']])
-    page=build('100',initial)
-    assert 'Старые сведения' in page.text_content()
-    build('100',None,'--no-planfix')
-    page=build('100')
-    assert 'Старые сведения' not in page.text_content() and page.xpath('//a[starts-with(@href,"https:")]/@href')==['https://example.org/design']
-    assert all(not c['planfix'] for c in load('regression/index.json')['cases'] if c['task']=='100')
-    page=build('100',None,'--planfix',ticket)
-    assert 'Старые сведения' not in page.text_content()
-    print('OK: local diagnostics, logs, no tracker, PC, inferred clients, all clients, blocked/unknown, regression, access changes')
+with patch.object(diagnostics,'checkout_state',side_effect=AssertionError), \
+     patch.object(diagnostics,'android_tools',side_effect=AssertionError):
+    assert diagnostics.doctor(None,None)['planfix']=='отключён'
+scope=qa.platform_scope('pc')
+assert scope==['pc'] and len(qa.platform_scope('all'))==4
+reject(qa.platform_scope,'pc,pc')
+diag=diagnostics.doctor(ROOT/'example-nonexistent',scope)
+assert diag['planfix']=='отключён' and 'android' not in diag
+data=json.loads((ROOT/'examples/desktop.json').read_text('utf8'))
+data.update(title='Пример',date='2026-12-16')
+tag='v2.10.0'
+text=md.assemble(data,'901',tag,1,scope)
+assert 'pc=pass' in text and 'mobile=' not in text
+reject(md.parse,text,'902',tag)
+reject(md.parse,text,'901',tag+'0')
+data['checks'][0]['cells']['mobile']=dict(status='blocked')
+reject(md.assemble,data,'901',tag,1,scope)
+doc=md.assemble(data,'901',tag,1,['pc','mobile','a14'])
+assert 'mobile=blocked' in doc and 'a14=unknown' in doc
+data['checks'][0]['task']='902'
+reject(md.assemble,data,'901',tag,1)
+print('OK: HTTPS origin, Windows, macOS and Linux credential adapters with fakes, platform and task scope')

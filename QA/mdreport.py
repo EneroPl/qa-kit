@@ -1,11 +1,6 @@
-"""One editable Markdown report per task. No network operations."""
+"""Pure Markdown contract and in-memory report assembly."""
 from datetime import date
-from hashlib import sha256
-from pathlib import Path
-import os
 import re
-import tempfile
-
 import qa
 
 LIMIT = 2 * 1024 * 1024
@@ -30,7 +25,7 @@ def decode(raw):
     return text
 
 
-def parse(text, task, tag=None, version=None):
+def parse(text, task, tag=None, version=None, *, inbox=False):
     """Validate local drafts too. Only an exact numbered task and tag can go online."""
     lines = text.split('\n')
     need(lines[0].startswith('# QA · ') and 0 < len(lines[0][7:].strip()) <= 500,
@@ -54,10 +49,10 @@ def parse(text, task, tag=None, version=None):
                  and match[1] not in values and match[2].strip(), f'Проверьте строку Markdown {index+1}')
             field = match[1]
             values[field] = match[2].strip()
-    need(meta.get('Задача') == task, 'В отчёте другая задача')
-    if tag is not None:
-        need(re.fullmatch(TASK,task) and re.fullmatch(TAG,tag) and meta.get('Релиз') == tag,
-             'Не совпадает номер задачи или точный тег релиза')
+    need((task is None and inbox or task and re.fullmatch(TASK,task)) and meta.get('Задача')==task,
+         'В отчёте другая задача')
+    if tag is not None or inbox:
+        need((tag is None or re.fullmatch(TAG,tag)) and meta.get('Релиз')==tag,'Проверьте точный тег релиза')
     need(re.fullmatch(r'[1-9][0-9]{0,5}',meta.get('Версия','')), 'Нужна версия от 1 до 999999')
     need(version is None or int(meta['Версия']) == version, 'Версия не совпадает с доской')
     need(meta.get('Вердикт') in ('ok','fix','other'), 'Проверьте вердикт QA')
@@ -83,12 +78,6 @@ def parse(text, task, tag=None, version=None):
     return meta, sections
 
 
-def path_for(d):
-    path = qa.report_folder(d)/(qa.code(d['task'])+'-Report.md')
-    need(not path.is_symlink() and (not path.exists() or path.is_file()), 'Проверьте путь Markdown')
-    return path
-
-
 def one(value):
     return ' '.join(str(value).split())
 
@@ -104,10 +93,10 @@ def observation(entry):
     return ' · '.join(one(entry[k]) for k in ('time','platform','build','status','note'))
 
 
-def render(d, version):
+def render(d, version, *, inbox=False):
     recap = d.get('recap',{})
     decision = recap.get('decision') or d.get('decision','')
-    verdict = d.get('verdict') or {'принять':'ok','на доработку':'fix'}.get(one(decision).lower(),'other')
+    verdict = d.get('verdict','other')
     notes = [decision,d.get('summary'),recap.get('scope'),recap.get('success'),recap.get('gaps')]
     for q in d.get('questions',[]):
         notes.append('Вопрос дизайнеру · '+(' '.join([q['text'],q.get('reason','')]) if isinstance(q,dict) else q))
@@ -118,7 +107,7 @@ def render(d, version):
     lines = ['# QA · '+one(d['title']), '']
     for label,value in [('Задача',d['task']),('Версия',version),('Релиз',d.get('release')),
                         ('Дата',d['date']),('Вердикт',verdict),('Вывод','\n'.join(filter(None,notes))),
-                        ('Ветка',None if d['branch']=='Не подтверждена' else d['branch']),
+                        ('Ветка',None if d.get('branch')=='Не подтверждена' else d.get('branch')),
                         ('Frontend',d.get('frontend')),('Backend',d.get('backend'))]:
         lines.extend(field(label,value))
     for c in d['checks']:
@@ -126,118 +115,92 @@ def render(d, version):
         for label,key in [('Роль','role'),('Условия','precondition'),('Шаги','actions'),('Ожидание','expected')]:
             lines.extend(field(label,c.get(key)))
         cells = c.get('cells',{})
-        statuses = [f"{p}={cells.get(p,{}).get('status','unknown')}" for p in dict.fromkeys([*d['platforms'],*cells])]
+        statuses = [f"{p}={cells.get(p,{}).get('status','unknown')}" for p in dict.fromkeys([*d.get('platforms',[]),*cells])]
         lines.extend(field('Платформы',', '.join(statuses)))
         if 'smoke' in c:
             lines.extend(field('Смоук','да' if c['smoke'] else 'нет'))
-    for b in d['issues']:
+    for b in d.get('issues',[]):
         kind = 'Техническое' if b.get('technical') else 'Попутно' if b.get('incidental') else 'Баг'
         lines.extend(['',f"## {kind} {b['id']} · {one(b['title'])}",''])
         description = [b['summary']]
-        for key,v in b['variants'].items():
+        for key,v in b.get('variants',{}).items():
             if key != 'all':
                 description.append({'web':'Веб','app':'Приложение'}.get(key,key))
             description.extend(f'{i}. {step}' for i,step in enumerate(v['steps'],1))
             description.extend(['Ожидалось · '+v['expected'],'Факт · '+v['actual'],'Проверено · '+v['reproduced']])
-        description.extend('Ретест · '+observation(t) for t in d['retests'] if t['bug']==b['id'])
-        for label,value in [('Проверка',b['criterion']),('Описание','\n'.join(description)),
-                            ('Платформы',', '.join(b['platforms'])),('Важность',b['severity']),('Приоритет',b['priority'])]:
+        description.extend('Ретест · '+observation(t) for t in d.get('retests',[]) if t['bug']==b['id'])
+        for label,value in [('Проверка',b.get('criterion')),('Описание','\n'.join(description)),
+                            ('Платформы',', '.join(b.get('platforms',[]))),('Важность',b.get('severity')),('Приоритет',b.get('priority'))]:
             lines.extend(field(label,value))
     result = '\n'.join(lines)+'\n'
-    parse(decode(result.encode()),d['task'])
+    parse(decode(result.encode()),d['task'],d['release'],version,inbox=inbox)
     return result
 
 
-def replace(path, before, blob):
-    """Compare again before committing, including an initially absent file."""
-    path.parent.mkdir(parents=True,exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-        tmp = Path(temp)/'new'
-        tmp.write_bytes(blob)
-        need(not path.is_symlink() and (path.read_bytes() if path.exists() else None)==before,
-             'Файл изменился во время записи')
-        os.replace(tmp,path)
+
+def assemble(facts,task,tag,version,platforms=None,*,inbox=False):
+    need(inbox or task and tag,'Укажите задачу и релиз для изменения отчёта')
+    need(isinstance(facts,dict) and str(facts.get('task',task))==str(task)
+         and facts.get('release',tag)==tag,'Проверьте задачу и точный тег входных данных')
+    need(facts.get('title') and facts.get('date') and facts.get('checks'),
+         'Нужны название, дата и фактические проверки')
+    d = dict(facts,task=task,release=tag)
+    if platforms:
+        need(set(d.get('platforms',[]))<=set(platforms),'Факты вне заданного охвата')
+        d['platforms']=platforms
+    for check in d['checks']:
+        need(re.fullmatch(KEY,check['id']) and check['name'].strip() and check.get('cells'),
+             'Для каждой проверки нужны ID, название и результаты по платформам')
+        need(str(check.get('task',task))==str(task) and check.get('release',tag)==tag,
+             'Посторонняя задача или релиз в проверке')
+        for p,cell in check['cells'].items():
+            need(re.fullmatch(KEY,p) and cell['status'] in STATES,'Проверьте платформу и статус')
+            need(not platforms or p in platforms,'Проверка вне заданного охвата')
+    for bug in d.get('issues',[]):
+        need(re.fullmatch(KEY,bug['id']) and bug['title'].strip() and bug['summary'].strip(),'Проверьте описание бага')
+        need(str(bug.get('task',task))==str(task) and bug.get('release',tag)==tag,
+             'Посторонняя задача или релиз в баге')
+        need(not (bug.get('incidental') and bug.get('technical')),'Проверьте тип замечания')
+        need(bug.get('criterion') or bug.get('incidental') or bug.get('technical'),'Свяжите баг с критерием')
+        need(not platforms or set(bug.get('platforms',[]))<=set(platforms),'Баг вне заданного охвата')
+    return render(d,version,inbox=inbox)
 
 
-def commit(path, before, text, d=None):
-    blob = text.encode('utf8')
-    if before != blob:
-        replace(path,before,blob)
-    if d is not None:
-        try:
-            qa.write_source(d)
-        except Exception:
-            if before is not None:
-                replace(path,blob,before)
-            elif path.read_bytes()==blob:
-                path.unlink()
-            raise
-    print(path)
-
-
-def build(d, existing=False, requested=None, reviewed=False):
-    path = path_for(d)
-    before = path.read_bytes() if path.exists() else None
-    legacy = qa.report_path(d) if before is None else None
-    need(not existing or before is not None or legacy.is_file(), 'Нет отчёта для обновления')
-    if before is not None:
-        meta,_ = parse(decode(before),d['task'])
-        version = int(meta['Версия'])
-        need(requested is None or requested==version, 'При правке версия не меняется')
-    else:
-        old = re.search(r'-Report-v([0-9]+)\.html$',legacy.name) if legacy.is_file() else None
-        version = requested if requested is not None else int(old[1]) if old else 1
-    content = render(qa.report_data(d),version)
-    if before is not None:
-        old_hash = d.get('markdownHash')
-        if decode(before)!=content and old_hash!=sha256(decode(before).encode()).hexdigest():
-            need(reviewed,'В Markdown есть отдельные правки. Сверьте их с исходными данными до пересборки.')
-            backup = qa.source(d['task']).parent/'versions'/(sha256(before).hexdigest()+'.json')
-            qa.save(backup,dict(markdown=decode(before)))
-    d['markdownHash'] = sha256(content.encode()).hexdigest()
-    commit(path,before,content,d)
-
-
-def update_bug(task,d,item):
-    import history
-    meta = d or {'task':task,'title':''}
-    path = path_for(meta)
-    if not path.exists():
-        need(d and qa.report_path(meta).is_file(),'Нет отчёта. Сохраните наблюдение через record.')
-        need(any(b['id']==item['bug'] and item['platform'] in b['platforms'] for b in d['issues']),
-             'Платформа вне охвата бага')
-        history.merge(d,dict(schema='yg-retest-1',task=task,entries=[item]))
-        return build(d,existing=True)
-    before = path.read_bytes()
-    text = decode(before)
-    header,sections = parse(text,task)
-    key = item['bug']
-    need(key in sections and sections[key][0] != 'Проверка','Не найдена карточка бага')
-    _,values,index = sections[key]
-    devices = [p.strip() for p in values.get('Платформы','').split(',') if p.strip()]
-    need(not devices or item['platform'] in devices, 'Платформа вне охвата бага')
-    if d:
-        need((d.get('release') or None) == header.get('Релиз'), 'Сначала сверьте релиз Markdown с базой')
-        registered = next((b for b in d['issues'] if b['id']==key),None)
-        need(registered and registered['criterion']==values.get('Проверка') and item['platform'] in registered['platforms'],
-             'Карточки в базе и Markdown расходятся')
-        history.merge(d,dict(schema='yg-retest-1',task=task,entries=[item]))
-    else:
-        history.validate(dict(issues=[dict(id=key)],platforms=qa.PLATFORMS),item)
-        need(not item['proof'],'Для хранения доказательств восстановите базу задачи')
+def parts(text,sections):
     lines = text.split('\n')
-    pos = next(i for i in range(index+1,len(lines)) if lines[i].startswith('- Описание: '))+1
-    while pos<len(lines) and (lines[pos].startswith('  ') or not lines[pos].strip()):
-        pos+=1
-    while not lines[pos-1].strip():
-        pos-=1
-    lines.insert(pos,'  Ретест · '+observation(item))
-    changed = '\n'.join(lines)
-    parse(changed,task)
-    if b'\r\n' in before:
-        changed = changed.replace('\n','\r\n')
-    if before.startswith(b'\xef\xbb\xbf'):
-        changed = '\ufeff'+changed
-    if d and d.get('markdownHash') == sha256(text.encode()).hexdigest():
-        d['markdownHash'] = sha256(decode(changed.encode()).encode()).hexdigest()
-    commit(path,before,changed,d)
+    starts = [(k,v[2]) for k,v in sections.items()]
+    fragments = {}
+    for i,(key,pos) in enumerate(starts):
+        end = starts[i+1][1] if i+1<len(starts) else len(lines)
+        fragments[key]='\n'.join(lines[pos:end]).rstrip()
+    return '\n'.join(lines[:starts[0][1]]).rstrip(),fragments
+
+
+def merge(current,proposed,task,tag):
+    """A full review replaces the summary, retaining unmentioned cases and issue history."""
+    _,old=parse(current,task,tag)
+    _,new=parse(proposed,task,tag)
+    _,combined=parts(current,old)
+    header,updates=parts(proposed,new)
+    for key,fragment in updates.items():
+        if key in old:
+            need((old[key][0]=='Проверка')==(new[key][0]=='Проверка'),'Изменилось назначение ID')
+            previous=[line for line in combined[key].splitlines() if line.startswith('  Ретест · ')]
+            if previous:
+                lines=fragment.splitlines()
+                pos=description_end(lines)
+                lines[pos:pos]=[entry for entry in previous if entry not in lines]
+                fragment='\n'.join(lines)
+        combined[key]=fragment
+    result='\n\n'.join([header,*combined.values()])+'\n'
+    parse(result,task,tag)
+    return result
+
+
+def description_end(lines):
+    index=next(i for i,line in enumerate(lines) if line.startswith('- Описание: '))+1
+    while index<len(lines) and (lines[index].startswith('  ') or not lines[index].strip()):
+        index+=1
+    while not lines[index-1].strip():
+        index-=1
+    return index

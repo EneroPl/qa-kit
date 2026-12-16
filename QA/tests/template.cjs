@@ -3,7 +3,8 @@ const fs=require('node:fs')
 const {chromium}=require(process.env.QA_PLAYWRIGHT||'playwright')
 const assert=require('node:assert/strict'),path=require('node:path')
 ;(async()=>{
- const files=process.argv.slice(2)
+ const examples=JSON.parse(fs.readFileSync(0,'utf8'))
+ const files=Object.keys(examples)
  assert(files.length,'Pass one or more synthetic examples for the template')
  const browser=await chromium.launch({channel:process.env.QA_BROWSER||'chrome'})
  try {
@@ -13,7 +14,7 @@ const assert=require('node:assert/strict'),path=require('node:path')
   p.on('pageerror',e=>failures.push(e.message))
   p.on('request',r=>{if(/^http/.test(r.url()))failures.push('network request')})
   // Use a disposable training example, never the user's published report.
-  const example=fs.readFileSync(file,'utf8')
+  const example=examples[file]
   await p.setContent(example,{waitUntil:'domcontentloaded'})
   if(path.basename(file)==='index.html'){
     const regression=await p.evaluate(()=>{

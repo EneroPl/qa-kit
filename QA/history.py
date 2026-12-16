@@ -1,24 +1,37 @@
-from qa import *
-from base64 import b64decode
-import binascii
-def validate(d,entry):
- need(isinstance(entry,dict) and entry['bug'] in {i['id'] for i in d['issues']},'Баг не из этой задачи')
- need(entry['status'] in STATUSES and entry['platform'] in d['platforms'],'Статус или устройство не поддерживается')
- need(all(isinstance(entry.get(k),str) for k in ['uid','build','time','note']),'Неполная запись')
- code(entry['uid']);dt.datetime.fromisoformat(entry['time'].replace('Z','+00:00'))
- need(entry['build'].strip() and len(entry['build'])<=150 and len(entry['note'])<=6000,'Проверьте сборку и примечание')
- need(len(entry.get('proof',[]))<=6,'Прикрепите до шести файлов')
- for proof in entry.get('proof',[]):
-  typ,payload=proof['src'].split(',',1)
-  magic={'data:image/png;base64':b'\x89PNG\r\n\x1a\n','data:image/jpeg;base64':b'\xff\xd8\xff','data:video/mp4;base64':b'ftyp'}
-  need(typ in magic and len(payload)<45000000,'Недопустимое вложение')
-  raw=b64decode(payload,validate=True);need(magic[typ] in raw[:12],'Ошибка формата')
-def merge(d,payload):
- need(payload.get('schema')=='yg-retest-1' and payload['task']==d['task'],'Задача или формат не совпадает')
- prev={e['uid']:e for e in d['retests']}
- for record in payload['entries']:
-  validate(d,record)
-  if record['uid'] in prev:need(record==prev[record['uid']],'Обнаружен конфликт записи')
-  else:prev[record['uid']]=record
- d['retests']=sorted(prev.values(),key=lambda r:r['time'])
- print('Всего записей ретеста',len(d['retests']))
+"""Apply only requested observations to a freshly read server document."""
+from datetime import datetime
+import mdreport as md
+import qa
+
+
+def update(text, task, tag, entries, platforms=None):
+    qa.need(isinstance(entries,list) and entries,'Нужны наблюдения по проверенным багам')
+    header,sections = md.parse(text,task,tag)
+    edits = {}
+    seen = set()
+    for item in entries:
+        key,platform = item['bug'],item['platform']
+        qa.need(key in sections and sections[key][0]=='Баг','Укажите ID основного бага этой задачи')
+        qa.need((key,platform) not in seen,'Две записи об одной платформе одного бага')
+        seen.add((key,platform))
+        _,fields,index = sections[key]
+        allowed = [v.strip() for v in fields.get('Платформы','').split(',') if v.strip()]
+        if not allowed and fields.get('Проверка'):
+            criterion = sections[fields['Проверка']][1]
+            allowed = [p.strip().partition('=')[0] for p in criterion['Платформы'].split(',')]
+        qa.need(platform in (allowed or qa.PLATFORMS) and (not platforms or platform in platforms),
+                'Платформа вне охвата бага')
+        qa.need(item['status'] in qa.STATUSES and item['note'].strip() and item['build'].strip(),
+                'Укажите статус, сборку и наблюдение')
+        now = datetime.now().astimezone().isoformat(timespec='seconds')
+        timestamp = item.get('time',now)
+        datetime.fromisoformat(timestamp.replace('Z','+00:00'))
+        observation = '  Ретест · '+md.observation(dict(item,time=timestamp))
+        edits.setdefault(index,[]).append(observation)
+    lines = text.split('\n')
+    for index in sorted(edits,reverse=True):
+        pos = index+md.description_end(lines[index:])
+        lines[pos:pos]=edits[index]
+    result = '\n'.join(lines)
+    md.parse(result,task,tag,int(header['Версия']))
+    return result

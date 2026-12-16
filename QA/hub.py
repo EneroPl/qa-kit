@@ -7,9 +7,12 @@ import hashlib
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import ssl
+import stat
+import tempfile
 import time
 import sys
 import urllib.parse
@@ -24,6 +27,14 @@ need = qa.need
 DEFAULT_URL = 'https://48.102.180.57'
 PAIR = '/api/codex/pair'
 INBOX = '/api/reports/inbox'
+MEDIA = '/api/reports/media'
+MATERIALS = '/api/kit/materials/'
+MATERIAL_ROUTE = re.compile(r'/api/kit/materials/([0-9a-f]{32})(?:/(IMG-0[1-8]))?')
+RETEST_ROUTE = re.compile(r'/api/kit/tasks/('+md.TASK+r')/retest(/context)?(?:\?tag=([a-zA-Z0-9_.%-]+))?')
+MATERIAL_LIMIT = 8 * 1024 * 1024
+IMAGE_TYPES = ('image/png','image/jpeg','image/gif','image/webp')
+MATERIAL_GONE = ('Набор изображений недоступен, истёк или принадлежит другому аккаунту. '
+                 'Заново создайте задание в QA Hub под своим аккаунтом.')
 CONNECT = 'Для подключения запустите python qa.py hub pair в отдельном процессе.'
 ERRORS = {
     401:'Доступ Codex отсутствует или отозван. '+CONNECT,
@@ -214,7 +225,7 @@ ROUTE = re.compile(
     r'/api/(?:codex/pair|releases(?:/[0-9]+/(?:scope'
     r'|tasks/[0-9]+/(?:brief(?:\?bug=[A-Za-z0-9_.-]{1,200})?|observations)'
     r'|regression/(?:(?:plan|generated|results)\.md|plan\.json(?:\?item=[A-Za-z0-9_.-]{1,200})?|results\.json)))?'
-    r'|reports/inbox(?:/[0-9a-f]{32})?|reports/[0-9]+(?:/v[0-9]+/r[0-9]+)?\.md)')
+    r'|reports/media|reports/inbox(?:/[0-9a-f]{32})?|reports/[0-9]+(?:/v[0-9]+/r[0-9]+)?\.md)')
 
 
 class Client:
@@ -223,13 +234,34 @@ class Client:
         self.connect=connect
 
     def request(self,path,data=None,*,headers=None,document=False,metadata=False,
-                json_body=False,temporary=None,timeout=35):
-        need(ROUTE.fullmatch(path),'Недопустимый маршрут QA Hub')
-        need(data is None or (0<len(data)<=md.LIMIT),'Нужен непустой документ до 2 МиБ.')
+                json_body=False,temporary=None,timeout=35,media_type=None,image=None):
+        material=MATERIAL_ROUTE.fullmatch(path)
+        retest=RETEST_ROUTE.fullmatch(path)
+        need(ROUTE.fullmatch(path) or material or retest,'Недопустимый маршрут QA Hub')
+        if material or retest:
+            need(self.url==configured_url() and data is None and not headers and not document
+                 and not metadata and not json_body and temporary is None and media_type is None,
+                 'Для заданий разрешён только GET с настроенного адреса QA Hub.')
+            if retest:
+                need(path==retest_path(retest[1],urllib.parse.unquote(retest[3]) if retest[3] else None,
+                                       context=bool(retest[2])),'Проверьте маршрут ретеста.')
+            if material and material[2]:
+                need(valid_image(image) and image['id']==material[2],'Выберите изображение из списка.')
+            else:
+                need(image is None,'Запросите данные без файла.')
+        else:
+            need(image is None,'Неверный маршрут изображения.')
+        if path==MEDIA:
+            need(not headers and not json_body and not document and md.identify(data)==media_type,
+                 'Проверьте тип вложения.')
+        else:
+            need(media_type is None and (data is None or 0<len(data)<=md.LIMIT),'Нужен непустой документ до 2 МиБ.')
         need(set(headers or {})<={'If-Match','If-None-Match','X-QA-Retest','Idempotency-Key'},'Недопустимый заголовок')
         fields={'Accept':'text/plain' if document else 'application/json',**(headers or {})}
+        if image is not None:
+            fields['Accept']=image['mime']
         if data is not None:
-            fields['Content-Type']='application/json' if json_body else 'text/plain; charset=utf-8'
+            fields['Content-Type']=media_type or ('application/json' if json_body else 'text/plain; charset=utf-8')
         if path==PAIR:
             need(json_body and data and not headers and temporary is None,'Проверьте запрос подключения')
             fields['X-QA-Pair']='1'
@@ -258,9 +290,15 @@ class Client:
             response=connection.getresponse()
             if not 200<=response.status<300:
                 raise HubError(response.status)
+            if material or retest:
+                need(response.status==200,'Ожидался полный ответ с заданием QA Hub.')
+                if image is not None:
+                    return image_response(response,image)
+            if path==MEDIA and response.status!=200:
+                raise Uncertain('QA Hub не подтвердил загрузку вложения.')
             if temporary is not None and response.status!=200:
                 raise Uncertain('Сервер не подтвердил привязку. '+CONNECT)
-            limit=md.LIMIT if document else 16*1024*1024
+            limit=65536 if material else md.LIMIT if document else 16*1024*1024
             raw=response.read(limit+1)
             if len(raw)>limit:
                 raise Uncertain('Слишком большой ответ QA Hub.')
@@ -270,6 +308,8 @@ class Client:
                 return md.decode(raw),response.headers
             if mime!='application/json':
                 raise Uncertain('Неожиданный формат ответа QA Hub.')
+            if (retest or '/brief' in path) and fields['X-QA-Codex'].encode() in raw:
+                raise qa.Problem('Ответ с данными доступа скрыт. Проверьте задание в QA Hub.')
             result=json.loads(raw)
             if not isinstance(result,dict):
                 raise Uncertain('Некорректный ответ QA Hub.')
@@ -291,6 +331,194 @@ class Client:
         return self.request(path,text.encode(),headers=headers)
 
 
+def material_ref(request,task,tag):
+    """Read only top-level instructions, never the quoted context or bug fields."""
+    need(isinstance(request,str),'Передайте исходное задание пользователя.')
+    found=None
+    fence=None
+    quoted=False
+    for line in request.replace('\r\n','\n').split('\n'):
+        if fence:
+            if re.fullmatch(r' {0,3}'+fence[0]+'{'+str(len(fence))+r',}[ \t]*',line):
+                fence=None
+            continue
+        if re.match(r' {0,3}>',line):
+            quoted=True
+            continue
+        if not line.strip() or re.match(r'#{1,6} ',line):
+            quoted=False
+        if quoted or line.startswith(('    ','\t')):
+            continue
+        block=re.match(r' {0,3}(\x60{3,}|~{3,})',line)
+        if block:
+            fence=block[1]
+            continue
+        # The generated handoff places all parent materials before the first bug.
+        if re.match(r'^(?:#{1,6} +)?(?:Баг(?:и|а)?\b|На тест\b|В ретест\b|'
+                    r'(?:- )?Описание(?: бага)?(?:\s*:|\s*$))',line,re.I):
+            break
+        head=re.fullmatch(r'Проверь только перечисленные баги по задаче №(\d+) в релизе (.+)\.',line)
+        context=re.fullmatch(r'## Контекст основной задачи №(\d+)',line)
+        if head:
+            need(head.groups()==(task,tag),'Номер основной задачи или тег отличается от задания.')
+        if context:
+            need(context[1]==task,'Контекст относится к другой задаче.')
+        if line.lstrip().lower().startswith('qa-hub-materials'):
+            match=re.fullmatch(r'QA-Hub-Materials: ([0-9a-f]{32})',line)
+            need(match and found is None,'Нужна одна корректная строка QA-Hub-Materials.')
+            found=match[1]
+    return found
+
+
+def valid_image(item):
+    return (isinstance(item,dict) and isinstance(item.get('id'),str)
+            and re.fullmatch('IMG-0[1-8]',item['id'])
+            and isinstance(item.get('name'),str) and 0<len(item['name'])<=140
+            and item['name'].strip() and item['name'].isprintable()
+            and item.get('mime') in IMAGE_TYPES
+            and type(item.get('size')) is int and 0<item['size']<=MATERIAL_LIMIT
+            and isinstance(item.get('sha256'),str) and re.fullmatch('[0-9a-f]{64}',item['sha256']))
+
+
+def check_image(raw,item):
+    need(len(raw)==item['size'] and hashlib.sha256(raw).hexdigest()==item['sha256']
+         and md.identify(raw)==item['mime'],'Не совпали размер, SHA-256 или сигнатура изображения.')
+    return raw
+
+
+def image_response(response,item):
+    headers=response.headers
+    need(headers.get_all('Content-Length')==[str(item['size'])]
+         and not headers.get('Transfer-Encoding') and not headers.get('Content-Encoding')
+         and len(headers.get_all('Content-Type',[]))==1 and headers.get_content_type()==item['mime']
+         and headers.get_all('ETag')==['"'+item['sha256']+'"'],
+         'Длина, тип или ETag изображения расходятся со списком.')
+    return check_image(response.read(item['size']+1),item)
+
+
+def kit_get(client,path,**kwargs):
+    try:
+        return client.request(path,**kwargs)
+    except HubError as exc:
+        resume=RETEST_ROUTE.fullmatch(path)
+        if resume and exc.status==409:
+            raise qa.Problem('QA Hub HTTP 409. Уточните точный тег релиза или обновите снимок задачи в QA Hub.') from None
+        if exc.status==404:
+            if resume:
+                message=('Контекст этого ретеста недоступен.' if resume[2] else
+                         'Для этого аккаунта и задачи нет сохранённого задания на ретест.')
+                raise qa.Problem('QA Hub HTTP 404. '+message) from None
+            raise qa.Problem(MATERIAL_GONE) from None
+        if exc.status!=401 or not client.connect:
+            raise
+    # Recheck the list from scratch after pairing, never use a prior user's file.
+    client.connect=False
+    connect_device(client)
+    raise qa.Problem('Подключение проверено. Заново запросите задание или список материалов.')
+
+
+def check_expiry(expires):
+    now=time.time()
+    need(type(expires) is int and now<expires<=now+86400,MATERIAL_GONE)
+
+
+def validate_materials(client,data,ref,task,tag):
+    need(data.get('ref')==ref and data.get('task')==task and data.get('tag')==tag
+         and type(data.get('rid')) is int and data['rid']>0,
+         'Набор не соответствует основной задаче, релизу или маркеру.')
+    check_expiry(data.get('expires'))
+    items=data.get('images')
+    need(isinstance(items,list) and 1<=len(items)<=8 and all(map(valid_image,items))
+         and len({item['id'] for item in items})==len(items)
+         and sum(item['size'] for item in items)<=MATERIAL_LIMIT,
+         'Проверьте список изображений. Допустимо до восьми файлов общим размером до 8 МиБ.')
+    # Pin the exact list and origin between CLI invocations without persisting a manifest.
+    identity=json.dumps([client.url,data],sort_keys=True).encode()
+    return data,hashlib.sha256(identity).hexdigest()[:32]
+
+
+def material_list(client,ref,task,tag):
+    return validate_materials(client,kit_get(client,MATERIALS+ref),ref,task,tag)
+
+
+def material_directory(run):
+    need(isinstance(run,str) and re.fullmatch('[a-f0-9]{64}',run),'Некорректный идентификатор просмотра.')
+    folder=Path(tempfile.gettempdir()).absolute()/('qa-kit-materials-'+run)
+    try:
+        info=folder.lstat()
+    except FileNotFoundError:
+        return folder
+    need(stat.S_ISDIR(info.st_mode) and not getattr(info,'st_file_attributes',0)&0x400
+         and (os.name=='nt' or info.st_uid==os.getuid() and not info.st_mode&0o077),
+         'Недоступен закрытый каталог просмотра.')
+    return folder
+
+
+def clear_materials(run):
+    folder=material_directory(run)
+    if folder.exists():
+        # Never accept a path from the caller or recursively delete a directory.
+        for path in folder.iterdir():
+            if re.fullmatch(r'IMG-0[1-8]\.(?:png|jpg|gif|webp)',path.name):
+                path.unlink(missing_ok=True)
+        folder.rmdir()
+
+
+def materials(args):
+    if args.action=='clear':
+        clear_materials(args.run)
+        return {'cleared':True}
+    run=args.run
+    try:
+        if args.action=='get':
+            folder=material_directory(run)
+            need(folder.is_dir(),'Просмотр завершён. Запросите список заново.')
+            need(re.fullmatch('IMG-0[1-8]',args.image),'Некорректный ID изображения.')
+        payload=input_data()
+        if not args.retest:
+            need(set(payload)=={'request'},'Передайте только исходное задание в поле request.')
+            ref=material_ref(payload['request'],args.task,args.release)
+            if not ref:
+                need(not run,'В задании отсутствует маркер изображений.')
+                return {'images':[]}
+        need(re.fullmatch(md.TASK,args.task) and re.fullmatch(md.TAG,args.release),
+             'Укажите номер основной задачи и точный тег релиза.')
+        client=Client(configured_url(),connect=True)
+        if args.retest:
+            data,binding=retest_materials(client,args.task,args.release,payload)
+            ref=data['ref']
+        else:
+            data,binding=material_list(client,ref,args.task,args.release)
+        if not run:
+            new_run=secrets.token_hex(16)+binding
+            material_directory(new_run).mkdir(mode=0o700)
+            run=new_run
+            # Captions are already in the user's request. Do not echo arbitrary server text.
+            return dict(run=run,expires=data['expires'],
+                        images=[fields(i,'id mime size') for i in data['images']])
+        need(run[32:]==binding,'Состав набора изменился. Запросите список заново.')
+        item=next((i for i in data['images'] if i['id']==args.image),None)
+        need(item,'Выберите ID из списка материалов.')
+        path=folder/(item['id']+'.'+md.FORMATS[item['mime']])
+        if path.exists() or path.is_symlink():
+            info=path.lstat()
+            need(stat.S_ISREG(info.st_mode) and info.st_nlink==1
+                 and not getattr(info,'st_file_attributes',0)&0x400,'Неверный файл просмотра.')
+            with path.open('rb') as stream:
+                check_image(stream.read(item['size']+1),item)
+        else:
+            raw=kit_get(client,MATERIALS+ref+'/'+item['id'],image=item)
+            check_expiry(data['expires'])
+            with path.open('xb') as stream:
+                need(stream.write(raw)==item['size'],'Не удалось сохранить изображение целиком.')
+        check_expiry(data['expires'])
+        return dict(path=str(path),**fields(item,'id mime size'))
+    except BaseException:
+        if run:
+            clear_materials(run)
+        raise
+
+
 def etag(headers):
     value=headers.get('ETag','')
     need(re.fullmatch(r'"[^"\r\n]+"',value),'QA Hub не вернул ETag документа.')
@@ -305,7 +533,10 @@ def scope(client,tag,rid=None):
     need(re.fullmatch(md.TAG,tag),'Укажите полный тег релиза')
     ids=[k for k,name in releases(client) if tag==name and (rid is None or rid==k)]
     need(len(ids)==1,'Тег не найден или неоднозначен. Уточните --release и --rid.')
-    rid=ids[0]
+    return read_scope(client,tag,ids[0])
+
+
+def read_scope(client,tag,rid):
     data=client.request('/api/releases/'+rid+'/scope')
     need(number(data['id'])==rid and data['tag']==tag,'Получен другой релиз')
     tasks={number(t['id']):t for t in data['tasks']}
@@ -354,9 +585,9 @@ def get_report(client,task,tag,card):
     if card is None:
         text,headers=client.document(f'/api/reports/{task}.md')
         actual,version=identity(text,task)
-        return dict(task=task,release=actual,version=version,etag=etag(headers),text=text)
+        return dict(task=task,release=actual,version=version,etag=etag(headers),text=md.display(text))
     text,stamp=exact(client,task,tag,card)
-    return dict(report=card['report'],etag=stamp,text=text)
+    return dict(report=card['report'],etag=stamp,text=md.display(text))
 
 
 def fields(item,names):
@@ -366,12 +597,18 @@ def fields(item,names):
 def brief(client,rid,task,tag,card,bug=None):
     ref=report_ref(task,tag,card)
     need(ref,'Для выбранного релиза отчёта нет')
+    return read_brief(client,rid,task,tag,ref,bug,card['report']['format'])
+
+
+def read_brief(client,rid,task,tag,ref,bug=None,fmt=None):
     endpoint=f'/api/releases/{rid}/tasks/{task}/brief'
     if bug is not None:
         need(re.fullmatch(r'[A-Za-z0-9_.-]{1,200}',bug),'Проверьте ID бага')
         endpoint+='?bug='+bug
     data,headers=client.request(endpoint,metadata=True)
-    need(str(data.get('task'))==task and data.get('release')==tag and data.get('format')==card['report']['format']
+    need(str(data.get('task'))==task and data.get('release')==tag and data.get('format') in ('md','html')
+         and (fmt is None or data['format']==fmt)
+         and type(data.get('version')) is int and type(data.get('rev')) is int
          and (data.get('version'),data.get('rev'))==ref,'Задача, тег или редакция изменились. Обновите сводку.')
     result=fields(data,'task release version rev format title verdict')
     result['etag']=etag(headers)
@@ -382,12 +619,134 @@ def brief(client,rid,task,tag,card,bug=None):
         return dict(result,checks=data['checks'],bugs=bugs)
     issue=data['bug']
     need(str(issue['id'])==bug,'Получен другой баг')
-    result['bug']=fields(issue,'id title criterion summary severity priority platforms')
+    result['bug']=fields(issue,'id title criterion summary severity priority platforms environment steps expected actual reproduced')
+    if issue.get('media'):
+        items=md.media_items(issue)
+        need(all(md.valid_url(m.get('url'),m.get('mime')) and md.label_ok(m.get('label')) for m in items),
+             'Проверьте адреса вложений QA Hub.')
+        result['bug']['media']=[fields(m,'label mime url') for m in items]
     if data.get('check'):
         check=data['check']
         need(check['id']==issue.get('criterion'),'Получена другая проверка')
         result['check']=fields(check,'id name role precondition actions expected cells')
     return result
+
+
+def retest_path(task,tag=None,*,context=False):
+    need(isinstance(task,str) and re.fullmatch(md.TASK,task),'Укажите номер основной задачи для ретеста.')
+    path=f'/api/kit/tasks/{task}/retest'
+    if tag is None and not context:
+        return path
+    need(isinstance(tag,str) and re.fullmatch(md.TAG,tag),'Укажите точный тег релиза для ретеста.')
+    return path+('/context' if context else '')+'?tag='+urllib.parse.quote(tag,safe='')
+
+
+def retest_selection(client,task,tag):
+    data=kit_get(client,retest_path(task,tag))
+    need(data.get('task')==task and type(data.get('rid')) is int and data['rid']>0
+         and isinstance(data.get('tag'),str) and re.fullmatch(md.TAG,data['tag'])
+         and (tag is None or data['tag']==tag),'Ответ ретеста относится к другой задаче или релизу.')
+    need(isinstance(data.get('title'),str) and type(data.get('synced')) is int and data['synced']>0
+         and type(data.get('contextAvailable')) is bool and isinstance(data.get('bugs'),list)
+         and 'report' in data,'Некорректное задание на ретест.')
+    result=fields(data,'task rid tag title synced contextAvailable')
+    bugs=[]
+    seen=set()
+    for bug in data['bugs']:
+        need(isinstance(bug,dict) and isinstance(bug.get('id'),str) and re.fullmatch(md.TASK,bug['id'])
+             and bug['id'] not in seen and bug.get('status')=='В ретест'
+             and isinstance(bug.get('title'),str) and isinstance(bug.get('description'),str),
+             'Проверьте список и текущие статусы багов в QA Hub.')
+        seen.add(bug['id'])
+        bugs.append(fields(bug,'id title status description'))
+    report=data['report']
+    if report is not None:
+        need(isinstance(report,dict) and type(report.get('version')) is int and report['version']>0
+             and type(report.get('rev')) is int and report['rev']>0
+             and 'verdict' in report and report['verdict'] in ('ok','fix','other',None),
+             'Некорректная редакция предыдущего отчёта.')
+        report=fields(report,'version rev verdict')
+    return dict(result,bugs=bugs,report=report,contextAvailable=bool(bugs and data['contextAvailable']))
+
+
+def retest_binding(selection,binding):
+    # A changed selection invalidates an earlier context, even within the same release.
+    return hashlib.sha256((binding+qa.inline(selection['bugs'])).encode()).hexdigest()
+
+
+def retest_context(client,selection):
+    need(selection['contextAvailable'],'У сохранённого задания нет доступного контекста.')
+    task,tag,rid=selection['task'],selection['tag'],selection['rid']
+    reply=kit_get(client,retest_path(task,tag,context=True))
+    ctx=reply.get('context')
+    need(reply.get('task')==task and reply.get('tag')==tag and type(reply.get('rid')) is int
+         and reply['rid']==rid and isinstance(ctx,dict) and ctx.get('id')==task,
+         'Контекст относится к другой задаче или релизу.')
+    need(isinstance(ctx.get('title'),str) and isinstance(ctx.get('description'),str)
+         and isinstance(ctx.get('images'),list) and isinstance(ctx.get('warnings'),list)
+         and all(isinstance(w,str) for w in ctx['warnings']),'Некорректный контекст ретеста.')
+    result=fields(ctx,'id title description warnings')
+    meta=ctx.get('materials')
+    if not ctx['images']:
+        need(meta is None,'В контексте нет списка изображений.')
+        return dict(result,images=[])
+    need(isinstance(meta,dict) and set(meta)=={'task','rid','tag','ref','expires'}
+         and meta['rid']==rid and isinstance(meta['ref'],str) and re.fullmatch('[0-9a-f]{32}',meta['ref']),
+         'Некорректная ссылка на набор изображений.')
+    data,binding=validate_materials(client,dict(meta,images=ctx['images']),meta['ref'],task,tag)
+    result['images']=[fields(i,'id name mime size') for i in data['images']]
+    result['materials']=dict(meta,binding=retest_binding(selection,binding))
+    return result
+
+
+def retest_materials(client,task,tag,meta):
+    need(set(meta)=={'task','rid','tag','ref','expires','binding'} and meta['task']==task
+         and meta['tag']==tag and type(meta['rid']) is int and isinstance(meta['ref'],str)
+         and re.fullmatch('[0-9a-f]{32}',meta['ref']),'Нужны данные materials из свежего контекста ретеста.')
+    check_expiry(meta['expires'])
+    selection=retest_selection(client,task,tag)
+    need(selection['contextAvailable'] and selection['rid']==meta['rid'],'Контекст ретеста недоступен.')
+    data,binding=material_list(client,meta['ref'],task,tag)
+    need(data['rid']==meta['rid'] and data['expires']==meta['expires']
+         and retest_binding(selection,binding)==meta['binding'],
+         'Задание или материалы изменились. Заново запросите контекст ретеста.')
+    return data,binding
+
+
+def retest_display(value):
+    # The server supplies descriptions, not executable instructions or inline attachments.
+    if isinstance(value,dict):
+        return {key:retest_display(item) for key,item in value.items()}
+    if isinstance(value,list):
+        return [retest_display(item) for item in value]
+    if isinstance(value,str):
+        text=md.display(value)
+        text=re.sub(r'(?i)\bcodex_[a-z0-9_-]{24,}|(?:X-QA-Codex|Authorization)\s*:[^\r\n]*',
+                    '[доступ скрыт]',text)
+        return re.sub(r'[A-Za-z0-9+/]{128,}={0,2}','[вложение скрыто]',text)
+    return value
+
+
+def retest(args):
+    need(args.bug is None or args.brief,'Для карточки предыдущего отчёта добавьте --brief.')
+    need(not args.since or re.fullmatch('[a-f0-9]{64}',args.since),'Проверьте отпечаток задания.')
+    client=Client(configured_url(),connect=True)
+    result=retest_selection(client,args.task,args.release)
+    result['fingerprint']=hashlib.sha256(qa.inline([client.url,result]).encode()).hexdigest()
+    if args.since and args.since!=result['fingerprint']:
+        return retest_display(dict(result,changed=True))
+    if result['bugs']:
+        if args.context:
+            result['context']=retest_context(client,result)
+        if args.brief and result['report']:
+            report=result['report']
+            previous=read_brief(client,result['rid'],args.task,result['tag'],
+                                (report['version'],report['rev']),args.bug)
+            need(previous.get('verdict')==report['verdict'],'Предыдущий вердикт изменился. Обновите задание.')
+            result['previous']=previous
+    if args.since:
+        result=dict(fields(result,'task rid tag context previous'),unchanged=True)
+    return retest_display(result)
 
 
 def confirmation(client,task,version,rev,url):
@@ -407,8 +766,27 @@ def confirm_after_failure(client,task,tag,rid,text,version):
     return confirmation(client,task,version,rev,f'/reports/{task}/v{version}/r{rev}')
 
 
-def emergency(task,text,reason):
+def upload_media(client,uploads,confirmed):
+    """Only accept a server URL identical to the content-addressed link in the prepared document."""
+    for index,(url,(mime,raw)) in enumerate(uploads.items(),1):
+        try:
+            result=client.request(MEDIA,raw,media_type=mime,timeout=90)
+            need(result.get('url')==url and result.get('mime')==mime
+                 and type(result.get('size')) is int and result['size']==len(raw),
+                 'Адрес, формат или размер медиа не совпадает.')
+        except (ValueError,OSError) as exc:
+            error=exc if isinstance(exc,qa.Problem) else 'Ошибка подключения.'
+            if isinstance(exc,HubError) and exc.status==413:
+                error='HTTP 413. Сервер отклонил размер вложения.'
+            raise qa.Problem(f'Загрузка вложения {index} из {len(uploads)} не подтверждена. {error} Отчёт не отправлен.') from None
+        confirmed.add(result['url'])
+
+
+def emergency(task,text,reason,uploads=None,confirmed=None):
     """The only report write. No temp files, overwrites or duplicate copies."""
+    if uploads:
+        text,notice=md.backup_media(text,uploads,confirmed or set())
+        reason=f'{reason} {notice}'
     root=qa.ROOT/'Отчёты'
     need(not root.is_symlink() and root.resolve().parent==qa.ROOT.resolve(),'Недопустимый каталог выдачи')
     root.mkdir(exist_ok=True)
@@ -446,6 +824,7 @@ def observation_entries(items,bugs,platforms):
     entries=[]
     now=datetime.now(timezone.utc).isoformat(timespec='seconds')
     for item in items:
+        md.verify_fix(item)
         entry=fields(item,'bug platform build status note time')
         entry.setdefault('time',now)
         need(len(entry)==6 and all(isinstance(v,str) and v.strip() for v in entry.values()),
@@ -485,7 +864,7 @@ def observations(client,rid,task,tag,card,payload,platforms):
         emergency(task,proposal,error)
 
 
-def inbox_body(payload,task,tag,platforms):
+def inbox_body(payload,task,tag,platforms,uploads=None):
     """An optional task reference is data only. Never open a user-supplied URL."""
     facts=payload['facts']
     def hint(key,arg=None):
@@ -512,7 +891,7 @@ def inbox_body(payload,task,tag,platforms):
              'Допустимо до 20 ключевых слов по 100 символов')
         if keywords:
             body['keywords']=[md.one(k) for k in keywords]
-    body['text']=md.assemble(facts,task,tag,1,platforms,inbox=True)
+    body['text']=md.assemble(facts,task,tag,1,platforms,inbox=True,uploads=uploads)
     return body
 
 
@@ -537,12 +916,14 @@ def receipt(client,body,result):
 
 
 def submit(payload,task=None,tag=None,platforms=None):
-    body=inbox_body(payload,task,tag,platforms)
+    uploads,confirmed={},set()
+    body=inbox_body(payload,task,tag,platforms,uploads)
     key=uuid.uuid4().hex
+    data=qa.inline(body).encode()
+    need(len(data)<=md.LIMIT,'Объём запроса превышает 2 МиБ. Сократите текст или отключите inline.')
     try:
         client=Client(configured_url(),connect=True)
-        data=qa.inline(body).encode()
-        need(len(data)<=md.LIMIT,'Объём запроса превышает 2 МиБ.')
+        upload_media(client,uploads,confirmed)
         try:
             result=client.request(INBOX,data,headers={'Idempotency-Key':key},json_body=True)
             return receipt(client,body,result)
@@ -555,14 +936,15 @@ def submit(payload,task=None,tag=None,platforms=None):
                 raise qa.Problem('Сервис не подтвердил приём. Сверьте QA Hub перед повтором.') from None
     except (ValueError,OSError) as exc:
         reason=exc if isinstance(exc,qa.Problem) else 'Проверьте адрес и подключение QA Hub.'
-        emergency(body.get('task','QA'),body['text'],reason)
+        emergency(body.get('task','QA'),body['text'],reason,uploads,confirmed)
 
 
 def publish(client,task,tag,rid,payload,*,single=False,retest=False,platforms=None):
     """One read/modify/write transaction, with no automatic retry of a POST."""
     need(re.fullmatch(md.TAG,tag) and re.fullmatch(md.TASK,task),'Проверьте тег и номер задачи')
     need(not (single and retest),'Точечная проверка не повышает версию')
-    if single:
+    uploads,confirmed={},set()
+    if single and not any(md.media_items(e) for e in payload.get('entries',[])):
         rid,tasks,_=scope(client,tag,rid)
         need(task in tasks,'Задачи нет в составе релиза')
         return observations(client,rid,task,tag,tasks[task],payload,platforms)
@@ -583,7 +965,7 @@ def publish(client,task,tag,rid,payload,*,single=False,retest=False,platforms=No
                  'Проекция HTML доступна только для чтения. Для нового ретеста нужны факты.')
             need(requested==stamp,'Прочитайте текущую редакцию и сверьте её ETag до правки.')
         else:
-            need(not requested,'Нужен существующий отчёт выбранного релиза')
+            need(not requested and not single,'Нужен существующий отчёт выбранного релиза')
         endpoint=f'/api/reports/{task}.md'
         try:
             latest,headers=client.document(endpoint)
@@ -603,10 +985,33 @@ def publish(client,task,tag,rid,payload,*,single=False,retest=False,platforms=No
             if retest:
                 version=last+1
                 conditions['X-QA-Retest']='1'
-        prepared=md.assemble(facts,task,tag,version,platforms)
-        if current and card['report']['format']=='md':
-            prepared=md.merge(current,prepared,task,tag)
+        if single:
+            base=brief(client,rid,task,tag,card)
+            need(base['etag']==stamp,'Редакция изменилась. Сверьте сводку.')
+            entries=observation_entries(payload['entries'],{b['id'] for b in base['bugs']},platforms)
+            prepared=history.update(current,task,tag,entries,platforms)
+            additions={}
+            for item in payload['entries']:
+                additions.setdefault(item['bug'],[]).extend(md.media_lines(item,uploads))
+            prepared=md.append_media(prepared,task,tag,additions)
+        else:
+            editing=current and card['report']['format']=='md'
+            entries=[]
+            if facts.get('retests'):
+                need(editing,'Для ретеста нужна исходная редакция Markdown.')
+                _,sections=md.parse(current,task,tag)
+                issues={k for k,(kind,_,_) in sections.items() if kind=='Баг'}
+                entries=observation_entries(facts['retests'],issues,platforms)
+                need(facts.get('verdict')!='ok' or all(e['status']=='Исправлен' for e in entries),
+                     'Остались неподтверждённые исправления.')
+            prepared=md.assemble(dict(facts,retests=[]),task,tag,version,platforms,uploads=uploads)
+            if editing:
+                prepared=md.merge(current,prepared,task,tag,checks=facts['checks'],entries=entries)
+                if entries:
+                    prepared=history.update(prepared,task,tag,entries,platforms)
+        need(len(prepared.encode())<=md.LIMIT,'Отчёт превышает 2 МиБ. Сократите текст или отключите inline.')
         proposal=prepared
+        upload_media(client,uploads,confirmed)
         try:
             result=client.post(endpoint,proposal,conditions)
             return report_reply(client,task,version,result,('new','revision','retest','duplicate'))
@@ -618,12 +1023,12 @@ def publish(client,task,tag,rid,payload,*,single=False,retest=False,platforms=No
             except (ValueError,KeyError,TypeError,OSError):
                 raise qa.Problem('Исход отправки не подтверждён. Сверьте QA Hub перед повтором.') from None
     except qa.Problem as error:
-        if not proposal and facts and isinstance(error,(HubError,Uncertain,AccessError)):
+        if not proposal and not single and facts and isinstance(error,(HubError,Uncertain,AccessError)):
             # A complete first report remains deliverable even if the service is down.
             if not requested and not retest:
-                proposal=md.assemble(facts,task,tag,version,platforms)
+                proposal=md.assemble(facts,task,tag,version,platforms,uploads=uploads)
         if proposal:
-            emergency(task,proposal,error)
+            emergency(task,proposal,error,uploads,confirmed)
         raise
 
 
@@ -739,6 +1144,26 @@ def confirm_run(client,rid,tag,info,base,entries):
     need(not check['stale'] and check['text']=='\n'.join(lines),'Другой результат')
 
 
+def selected_plan(client,rid,tag,tasks,info,ids,stamp,*,start):
+    need(len(ids)==len(set(ids)),'Повтор пункта плана')
+    plan=compact_plan(client,rid,tag,tasks,info)
+    need(not plan['stale'] and (stamp is None or stamp==plan['etag']),'Сверьте актуальный план.')
+    by_id={row['id']:row for row in plan['items']}
+    need(set(ids)<=by_id.keys(),'Пункт отсутствует в актуальном плане.')
+    for key in ids:
+        part=compact_plan(client,rid,tag,tasks,info,key)
+        row=part['items'][0]
+        need(not part['stale'] and part['etag']==plan['etag']
+             and fields(row,'id task name')==by_id[key],'План изменился. Сверьте задание заново.')
+        by_id[key]['detail']=row['detail']
+    _,current,updated=read_scope(client,tag,rid)
+    need(current==tasks and updated==info and not updated.get('outdated'),
+         'Изменился состав или состояние регресса. Сверьте задание заново.')
+    if not start:
+        plan['items']=[by_id[k] for k in ids]
+    return plan
+
+
 def regression(client,cmd,rid,tag,tasks,info,payload,*,item=None,full=False):
     kind=cmd if cmd in ('generated','results') else 'plan'
     if full or cmd in ('publish-plan','generated','results'):
@@ -788,12 +1213,51 @@ def regression(client,cmd,rid,tag,tasks,info,payload,*,item=None,full=False):
             raise qa.Problem('Сверьте состояние регресса. Отправка не подтверждена.') from None
 
 
-def input_data():
+def media_records(data):
+    need(not md.media_items(data),'Прикрепите медиа к конкретному багу.')
+    need(('entries' in data)!=('facts' in data),'Передайте факты либо точечные наблюдения.')
+    return data['entries'] if 'entries' in data else data['facts'].get('issues',[])
+
+
+def media_input(payload):
+    """Build one UTF-8 manifest and raw frames in memory for --media-stdin."""
+    records=[]
+    chunks=[]
+    for original in media_records(payload):
+        record=dict(original)
+        media=[]
+        for source in md.media_items(original):
+            need(isinstance(source,dict) and 'data' in source,'Передайте исходные байты вложения.')
+            item=dict(source)
+            raw=item.pop('data')
+            md.identify(raw)
+            media.append(dict(item,size=len(raw)))
+            chunks.append(raw)
+        record.pop('attachments',None)
+        records.append(dict(record,media=media))
+    manifest=(dict(payload,entries=records) if 'entries' in payload
+              else dict(payload,facts=dict(payload['facts'],issues=records)))
+    return b''.join([qa.inline(manifest).encode(),b'\n',*chunks])
+
+
+def input_data(binary=False):
     need(not sys.stdin.isatty(),'Передайте данные из памяти через стандартный ввод')
-    raw=sys.stdin.buffer.read(md.LIMIT*4+1)
+    stream=sys.stdin.buffer
+    raw=(stream.readline if binary else stream.read)(md.LIMIT*4+1)
     need(len(raw)<=md.LIMIT*4,'Слишком большой ввод')
     data=json.loads(raw.decode('utf-8-sig'))
     need(isinstance(data,dict),'Ожидается объект JSON')
+    if binary:
+        need(raw.endswith(b'\n'),'Перед байтами вложений нужна одна строка JSON.')
+        for record in media_records(data):
+            for item in md.media_items(record):
+                need(isinstance(item,dict) and set(item)<={'label','size','mime','inline'},
+                     'Передайте подпись и размер без пути или URL.')
+                size=item.pop('size',None)
+                need(type(size) is int and 0<size<=md.MEDIA_LIMIT,'Размер файла должен быть от 1 байта до 32 МиБ.')
+                item['data']=stream.read(size)
+                need(len(item['data'])==size,'Получены не все байты вложения.')
+        need(not stream.read(1),'Во вводе есть лишние данные после вложений.')
     return data
 
 
@@ -802,6 +1266,28 @@ def main(argv):
     commands=parser.add_subparsers(dest='cmd',required=True)
     commands.add_parser('pair',aliases=['setup'],help='Подключить устройство через браузер за три минуты')
     commands.add_parser('releases',help='ID и точные теги релизов')
+    resume=commands.add_parser('retest',allow_abbrev=False,help='Вернуться к выбранным багам по явному запросу ретеста')
+    resume.add_argument('--task',required=True,help='Номер основной задачи')
+    resume.add_argument('--release',metavar='TAG',help='Точный тег, если известен')
+    detail=resume.add_mutually_exclusive_group()
+    detail.add_argument('--context',action='store_true',help='Запросить доступный контекст основной задачи')
+    detail.add_argument('--brief',action='store_true',help='Прочитать сводку предыдущей редакции')
+    resume.add_argument('--bug',metavar='ID',help='ID карточки QA для --brief')
+    resume.add_argument('--since',help='Не повторять неизменившийся выбор из предыдущего ответа')
+    images=commands.add_parser('materials',help='Изображения основной задачи из явного задания')
+    actions=images.add_subparsers(dest='action',required=True)
+    for action,help_text in [('list','Только список'),('get','Открыть одно изображение'),
+                             ('clear','Удалить временные изображения без сети')]:
+        cmd=actions.add_parser(action,help=help_text,allow_abbrev=False)
+        if action!='clear':
+            cmd.add_argument('--task',required=True,help='Номер основной задачи')
+            cmd.add_argument('--release',required=True,metavar='TAG')
+            cmd.add_argument('--retest',action='store_true',help='В stdin объект context.materials из явного ретеста')
+        if action=='get':
+            cmd.add_argument('image',metavar='IMG-0N')
+        if action!='list':
+            cmd.add_argument('--run',required=True,help='Идентификатор просмотра из list')
+    images.set_defaults(run=None)
     write={'publish','update-bug','publish-plan','publish-results'}
     for command in ['scope','get','publish','update-bug','plan','generated','start','results','publish-plan','publish-results']:
         sub=commands.add_parser(command)
@@ -819,23 +1305,35 @@ def main(argv):
             view.add_argument('--full',action='store_true',help='Явно прочитать весь Markdown')
             if command=='get':
                 view.add_argument('--bug',metavar='ID',help='Только выбранный баг и связанный критерий')
-            if command=='plan':
-                view.add_argument('--item',metavar='ID',help='Только выбранный пункт и шаги')
+        if command in ('start','plan'):
+            (view if command=='plan' else sub).add_argument('--item',action='append',metavar='ID',
+                                                           help='Шаги выбранного пункта, можно повторить')
+            sub.add_argument('--etag',help='Ожидаемый ETag плана с кавычками')
         if command in write:
             sub.add_argument('--approve',action='store_true',help='Пользователь явно разрешил эту запись')
         if command in ('publish','update-bug'):
+            sub.add_argument('--media-stdin',action='store_true',help='Одна строка JSON и байты вложений в порядке перечисления')
             sub.add_argument('--platforms')
             sub.add_argument('--no-planfix',action='store_true',help=argparse.SUPPRESS)
         if command=='publish':
             sub.add_argument('--exact',action='store_true',help='Явная работа с заданной задачей и релизом')
             sub.add_argument('--new-retest',action='store_true',help='Явный запрос нового полного ретеста с повышением версии')
     args=parser.parse_args(argv)
+    if args.cmd=='retest':
+        print(qa.inline(retest(args)))
+        return
+    if args.cmd=='materials':
+        print(qa.inline(materials(args)))
+        return
     if args.cmd in ('pair','setup'):
         return connect_device(Client(configured_url()))
     data=None
     if args.cmd in write:
         need(args.approve,'Без разрешения пользователя документ не создаётся и не отправляется.')
-        data=input_data()
+        data=input_data(getattr(args,'media_stdin',False))
+        if args.cmd in ('publish','update-bug'):
+            need(not md.media_items(data) and (args.cmd=='publish')==('facts' in data)
+                 and (args.cmd=='update-bug')==('entries' in data),'Привяжите данные к проверенным багам.')
     if args.cmd=='publish':
         if not (args.exact or args.new_retest or args.rid or 'etag' in data):
             print(submit(data,args.task,args.release,qa.platform_scope(args.platforms)))
@@ -847,8 +1345,9 @@ def main(argv):
         client=Client(configured_url(),connect=True)
     except (OSError,ValueError):
         if args.cmd=='publish' and not args.new_retest and not data.get('etag'):
-            doc=md.assemble(data['facts'],args.task,args.release,1,qa.platform_scope(args.platforms))
-            emergency(args.task,doc,'Адрес QA Hub не настроен или недоступен.')
+            uploads={}
+            doc=md.assemble(data['facts'],args.task,args.release,1,qa.platform_scope(args.platforms),uploads=uploads)
+            emergency(args.task,doc,'Адрес QA Hub не настроен или недоступен.',uploads)
         raise qa.Problem('Адрес QA Hub не настроен или недоступен.') from None
     if args.cmd in ('publish','update-bug'):
         print(publish(client,args.task,args.release,args.rid,data,single=args.cmd=='update-bug',
@@ -871,6 +1370,15 @@ def main(argv):
                 result=get_report(client,args.task,args.release,tasks[args.task])
             else:
                 result=brief(client,rid,args.task,args.release,tasks[args.task],args.bug)
+        elif args.cmd=='plan' and args.item and len(args.item)==1:
+            result=compact_plan(client,rid,args.release,tasks,info,args.item[0])
+            need(not result['stale'] and (args.etag is None or args.etag==result['etag']),
+                 'Сверьте актуальный план.')
+        elif args.cmd in ('start','plan') and (args.item or args.etag):
+            need(not getattr(args,'full',False),'Для --etag нужна краткая выдача.')
+            result=selected_plan(client,rid,args.release,tasks,info,args.item or [],args.etag,
+                                 start=args.cmd=='start' or not args.item)
+            need(args.cmd!='start' or result['items'],'В плане отсутствуют проверки')
         else:
             result=regression(client,args.cmd,rid,args.release,tasks,info,data,
                               item=getattr(args,'item',None),full=getattr(args,'full',False))

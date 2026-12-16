@@ -1,4 +1,6 @@
 """Short, local diagnostics. No browser, tracker, emulator or product is started."""
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,15 +20,24 @@ def checkout_state(base):
                 ['git', '--no-optional-locks', *args], cwd=base, text=True, timeout=6,
                 stderr=subprocess.DEVNULL, encoding='utf8', errors='replace').strip()
         try:
-            state['sha'] = git('rev-parse', 'HEAD')
-            state['branch'] = git('branch', '--show-current') or 'detached HEAD'
-            state['changedFiles'] = len(git('status', '--porcelain', '--untracked-files=normal').splitlines())
+            lines=git('status','--porcelain=v2','--branch','--untracked-files=normal').splitlines()
+            for line in lines:
+                if line.startswith('# branch.oid ') and '(initial)' not in line:
+                    state['sha']=line.split()[-1]
+                if line.startswith('# branch.head '):
+                    state['branch']=line.split()[-1]
+            state['changedFiles']=sum(not line.startswith('# ') for line in lines)
         except (OSError, subprocess.SubprocessError):
             state['git'] = 'не удалось определить состояние'
     elif (base / 'qa-revision.txt').is_file():
         sha = (base / 'qa-revision.txt').read_text('utf8').strip()
         if re.fullmatch('[a-fA-F0-9]{7,64}', sha):
             state['sha'] = sha
+    state['dependencies']={}
+    for name in ('package.json','package-lock.json','pnpm-lock.yaml','yarn.lock','bun.lock','poetry.lock','uv.lock'):
+        path=base/name
+        if path.is_file() and not path.is_symlink():
+            state['dependencies'][name]=hashlib.sha256(path.read_bytes()).hexdigest()[:16]
     return state
 
 
@@ -60,13 +71,23 @@ def local_ports(raw):
     return result
 
 
-def doctor(checkout, platforms, *, sdk=None, ports=None):
+def doctor(checkout, platforms, *, sdk=None, ports=None, backend=None):
     tools = {name: bool(shutil.which(name)) for name in ['git', 'node']}
     result = {'python': sys.version.split()[0], 'tools': tools,
               'platforms': list(platforms) if platforms else 'auto',
               'planfix': 'отключён'}
     if checkout is not None:
         result['frontend'] = checkout_state(Path(checkout).resolve())
+    if backend is not None:
+        result['backend'] = checkout_state(Path(backend).resolve())
+    if tools['node'] and (checkout or backend):
+        try:
+            version=subprocess.check_output(['node','--version'],timeout=4,stderr=subprocess.DEVNULL,
+                                            text=True).strip()
+            if re.fullmatch(r'v\d+\.\d+\.\d+',version):
+                result['nodeVersion']=version
+        except (OSError,subprocess.SubprocessError):
+            pass
     if sdk or platforms and set(platforms) & {'a14', 'a16'}:
         result['android'] = android_tools(sdk)
     if ports:
@@ -74,35 +95,51 @@ def doctor(checkout, platforms, *, sdk=None, ports=None):
     return result
 
 
-def summary(path):
+def summary(path=None, *, exit_code=None, expected=None):
     """Keep raw diagnostics in their file. Return bounded counts and failure locations."""
-    if path.suffix.lower() != '.json':
+    raw=None if path else sys.stdin.buffer.read().decode('utf-8-sig',errors='replace')
+    is_json=path.suffix.lower()=='.json' if path else raw.lstrip().startswith('{')
+    if not is_json:
         patterns = {'error': r'\b(?:errors?|failed|fail|fatal|exception)\b|ошибк|падени',
                     'warning': r'\bwarn(?:ing)?\b|предупрежден'}
         hits = {key: {'count': 0, 'firstLines': []} for key in patterns}
-        with path.open(encoding='utf8', errors='replace') as log:
+        with (path.open(encoding='utf8', errors='replace') if path else io.StringIO(raw)) as log:
             n = 0
             for n, line in enumerate(log, 1):
+                line=re.sub(r'(?<![\d.])0\s+(?:errors?|failed|failures?|warnings?)\b','',line,flags=re.I)
                 for key, pattern in patterns.items():
                     if re.search(pattern, line, re.I):
                         hits[key]['count'] += 1
                         if len(hits[key]['firstLines']) < 5:
                             hits[key]['firstLines'].append(n)
-        return {'lines': n, 'markers': hits}
-    doc = json.loads(path.read_text('utf-8-sig'))
-    return test_summary(doc)
+        return {'lines':n,'markers':hits,'exitCode':exit_code,'complete':False}
+    doc=json.loads(path.read_text('utf-8-sig') if path else raw)
+    return test_summary(doc,exit_code=exit_code,expected=expected)
 
 
-def test_summary(doc):
+def test_summary(doc, *, exit_code=None,expected=None):
     if not isinstance(doc, dict) or 'testResults' not in doc:
         raise ValueError('Для JSON нужна сводка Vitest с testResults')
     failures = []
+    confirmed=executed=0
+    incomplete=False
     for suite in doc['testResults']:
         items = suite.get('assertionResults', [])
+        confirmed+=sum(case.get('status')=='passed' for case in items)
+        executed+=sum(case.get('status') in ('passed','failed') for case in items)
+        incomplete |= suite.get('status')!='passed' or any(case.get('status')!='passed' for case in items)
         failed = [i for i, case in enumerate(items) if case.get('status') == 'failed']
         if failed or suite.get('status') == 'failed':
-            failures.append({'file': Path(suite['name']).name, 'failed': len(failed),
+            reason='test' if failed else 'before-tests' if not items else 'suite'
+            failures.append({'file': Path(suite.get('name','')).name, 'failed': len(failed),'stage':reason,
                              'firstIndexes': failed[:5]})
-    return {'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],
-            'failed': doc['numFailedTests'], 'skipped': doc.get('numPendingTests', 0) + doc.get('numTodoTests', 0),
-            'failedSuites': len(failures), 'firstFailures': failures[:5]}
+    skipped=doc.get('numPendingTests',0)+doc.get('numTodoTests',0)
+    failed_suites=max(len(failures),doc.get('numFailedTestSuites',0))
+    complete=(exit_code==0 and not incomplete and doc.get('success') is True
+              and not (failed_suites or doc['numFailedTests'] or skipped or doc.get('numPendingTestSuites'))
+              and doc.get('numTotalTestSuites')==doc.get('numPassedTestSuites')
+              and confirmed==doc['numTotalTests']==doc['numPassedTests'] and confirmed>0
+              and expected==confirmed)
+    return {'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],'executed':executed,
+            'failed': doc['numFailedTests'], 'skipped': skipped, 'expected':expected,
+            'failedSuites':failed_suites,'firstFailures':failures[:5],'exitCode':exit_code,'complete':complete}

@@ -1,5 +1,6 @@
 """Scope, consent and platform adapters. Never open a real credential store."""
 import ctypes
+from copy import deepcopy
 from contextlib import redirect_stdout,redirect_stderr
 import io
 import os
@@ -107,4 +108,92 @@ doc=md.assemble(data,'901',tag,1,['pc','mobile','a14'])
 assert 'mobile=blocked' in doc and 'a14=unknown' in doc
 data['checks'][0]['task']='902'
 reject(md.assemble,data,'901',tag,1)
+
+def gate():
+    check=dict(id='C1',name='Значение',actions='Открыть повторно',expected='Б',
+               cells={'pc':dict(status='pass',detail='Вижу Б')})
+    row=dict(id='C1',platforms=['pc'],expected='Б')
+    good=dict(title='Правка',date='2026-12-17',frontend='demo 42',backend='API 2',
+              verdict='ok',plan=[row],checks=[check])
+    def doc(facts,platforms=None):
+        return md.assemble(facts,'901',tag,1,platforms)
+    assert md.coverage(good)['verdict']=='ok' and 'pc=pass' in doc(good)
+    reject(doc,good,['pc','mobile'])
+    for change in (dict(frontend=''),dict(backend=''),dict(plan=[]),dict(plan=[row,row]),
+                   dict(plan=[row,dict(row,id='C2')]),dict(plan=[dict(row,expected='А')]),
+                   dict(checks=[check,check]),dict(issues=[dict(id='B1',criterion='C1')])):
+        reject(doc,dict(good,**change))
+    for status in ('fail','partial','blocked','unknown','note','skip','na','pass'):
+        fact=deepcopy(good)
+        fact['checks'][0]['cells']['pc']=dict(status=status,detail='Признак' if status!='pass' else '')
+        assert md.coverage(fact)['verdict']==('fix' if status=='fail' else 'other')
+        reject(doc,fact)
+    wrong=dict(check,cells={'mboile':dict(status='pass')})
+    reject(doc,dict(good,checks=[wrong],verdict='other'))
+    for kind in ('technical','incidental'):
+        issue={'id':'B1','title':'Другое','summary':'Вне задачи',kind:True}
+        assert 'Вердикт: ok' in doc(dict(good,issues=[issue]))
+        reject(doc,dict(good,issues=[dict(issue,platforms=['mboile'])],verdict='other'))
+    both=deepcopy(good)
+    both['plan'][0].update(platforms=['pc','mobile'],na={'mobile':'Только ПК по требованию'})
+    both['checks'][0]['cells']['mobile']=dict(status='na',detail='Вне применимости')
+    assert md.coverage(both)['na']==1 and 'mobile=na' in doc(both)
+    only=deepcopy(both)
+    only['plan'][0]['na']['pc']='Не применимо'
+    only['checks'][0]['cells']['pc']['status']='na'
+    reject(doc,only)
+
+    both['checks'][0]['cells']['mobile']=dict(status='fail',detail='Вижу А')
+    both['checks'].append(dict(check,id='C2',cells={'pc':dict(status='fail',detail='Ошибка C2')}))
+    before=doc(dict(both,verdict='fix',date='2026-12-15',frontend='demo 41'))
+    reject(md.merge,before,doc(good),'901',tag)
+    partial=doc(dict(good,verdict='other'))
+    combined=md.merge(before,partial,'901',tag)
+    assert all(s in combined for s in ('mobile=fail','Вижу А','Ошибка C2','2026-12-15 · demo 41 · API 2'))
+    assert md.merge(combined,partial,'901',tag)==combined
+    reject(md.merge,before,partial.replace('Ожидание: Б','Ожидание: В'),'901',tag)
+    wider=doc(dict(good,verdict='other',plan=[]),['pc','mobile'])
+    assert 'mobile=fail' in md.merge(before,wider,'901',tag,checks=[check])
+    issue=dict(status='Исправлен',platform='pc',bug='B',build='demo',note='Повторно Б')
+    reject(hub.observation_entries,[issue],{'B'},None)
+    issue.update(conditionMet=True,expectedMet=True)
+    assert hub.observation_entries([issue],{'B'},None)[0].keys()=={'status','platform','bug','build','time','note'}
+    reject(hub.observation_entries,[dict(issue,unstable=True,attempts=1)],{'B'},None)
+    assert hub.observation_entries([dict(issue,unstable=True,attempts=3)],{'B'},None)
+
+    # Confirm the exact publication path, with all transport replaced in memory.
+    client=Mock(url='https://example.invalid')
+    stamp='"previous"'
+    card=dict(id='901',report=dict(id=1,task='901',release=tag,format='md',version=1,rev=1))
+    client.post.return_value=dict(action='revision',version=1,rev=2,url='/reports/901/v1/r2')
+    client.document.return_value=(before,{'ETag':stamp})
+    def send(facts):
+        return hub.publish(client,'901',tag,'87',dict(facts=facts,etag=stamp),platforms=['pc'])
+    with patch.object(hub,'scope',return_value=('87',{'901':card},{})), \
+         patch.object(hub,'emergency',side_effect=AssertionError):
+        reject(send,good)
+        client.post.assert_not_called()
+        send(dict(good,verdict='other'))
+        assert 'mobile=fail' in client.post.call_args.args[1] and 'Ошибка C2' in client.post.call_args.args[1]
+        with_issue=dict(good,checks=[dict(check,cells={'pc':dict(status='fail',detail='Вижу А')})],
+                        verdict='fix',issues=[dict(id='B',criterion='C1',title='Потеря',actual='А',platforms=['pc'])])
+        client.document.return_value=(doc(with_issue),{'ETag':stamp})
+        reject(send,good)
+        reject(send,dict(good,retests=[dict(issue,expectedMet=False)]))
+        assert client.post.call_count==1
+        send(dict(good,retests=[issue]))
+        accepted=client.post.call_args.args[1]
+        assert 'Вердикт: ok' in accepted and 'Исправлен' in accepted and '## Баг B' in accepted
+        assert client.post.call_args.args[2]=={'If-Match':stamp}
+
+
+with patch.object(diagnostics.shutil,'which',return_value='git'), \
+     patch.object(diagnostics.subprocess,'check_output',return_value='# branch.oid abc1234\n# branch.head develop\n? local') as git, \
+     patch.object(Path,'exists',return_value=True):
+    state=diagnostics.checkout_state(ROOT)
+    assert git.call_count==1 and state['branch']=='develop' and state['sha']=='abc1234' and state['changedFiles']==1
+
+
+gate()
+print('OK: acceptance gate, previous observations by client, retest evidence')
 print('OK: HTTPS origin, Windows, macOS and Linux credential adapters with fakes, platform and task scope')

@@ -48,14 +48,36 @@ def main(args=None):
     doctor.add_argument('--ports')
     doctor.add_argument('--sdk',type=Path)
     doctor.add_argument('--checkout',type=Path,help='Только указанный проект')
-    summary = commands.add_parser('summary',help='Прочитать существующий лог без копирования')
-    summary.add_argument('--file',type=Path,required=True)
+    doctor.add_argument('--backend-checkout',type=Path)
+    doctor.add_argument('--expected-branch')
+    doctor.add_argument('--expected-sha')
+    coverage=commands.add_parser('coverage',help='Сверить план с фактами из stdin без отчёта')
+    coverage.add_argument('--platforms',default='auto')
+    summary = commands.add_parser('summary',help='Краткая диагностика лога или Vitest JSON')
+    source=summary.add_mutually_exclusive_group(required=True)
+    source.add_argument('--file',type=Path)
+    source.add_argument('--stdin',action='store_true')
+    summary.add_argument('--exit-code',type=int)
+    summary.add_argument('--expected-tests',type=int)
     a = parser.parse_args(args)
     import diagnostics
-    if a.command=='summary':
-        print(inline(diagnostics.summary(a.file)))
+    if a.command=='coverage':
+        import mdreport
+        data=json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
+        print(inline(mdreport.coverage(data.get('facts',data),platform_scope(a.platforms))))
+    elif a.command=='summary':
+        print(inline(diagnostics.summary(a.file,exit_code=a.exit_code,expected=a.expected_tests)))
     else:
-        print(inline(diagnostics.doctor(a.checkout,platform_scope(a.platforms),sdk=a.sdk,ports=a.ports)))
+        result=diagnostics.doctor(a.checkout,platform_scope(a.platforms),sdk=a.sdk,ports=a.ports,
+                                  backend=a.backend_checkout)
+        front=result.get('frontend',{})
+        print(inline(result))
+        if a.expected_branch:
+            need(front.get('branch')==a.expected_branch,'Не подтверждена целевая ветка фронтенда')
+        if a.expected_sha:
+            need(re.fullmatch('[a-fA-F0-9]{7,64}',a.expected_sha)
+                 and front.get('sha','').lower().startswith(a.expected_sha.lower()),
+                 'Не подтверждена целевая ревизия фронтенда')
 
 
 if __name__=='__main__':

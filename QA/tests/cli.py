@@ -44,9 +44,9 @@ with tempfile.TemporaryDirectory() as tmp:
         (home/path).parent.mkdir(parents=True,exist_ok=True)
         (home/path).write_bytes(b'preserve')
     start=state(home)
-    def invoke(*args):
+    def invoke(*args,raw=b'not even valid JSON'):
         return subprocess.run([sys.executable,'-X','utf8','qa.py',*args],cwd=home,timeout=15,
-                              env={**os.environ,'QA_HUB_URL':'invalid'},input=b'not even valid JSON',capture_output=True)
+                              env={**os.environ,'QA_HUB_URL':'invalid'},input=raw,capture_output=True)
     for cmd in ('publish','update-bug','publish-plan','publish-results'):
         task=['--task','901'] if cmd in ('publish','update-bug') else []
         call=invoke('hub',cmd,'--release','v2.10.0',*task)
@@ -54,6 +54,28 @@ with tempfile.TemporaryDirectory() as tmp:
     for old in ('init','save','build','cycle','checkpoint','bank','assign','run','plan','record','import-retest','add'):
         assert invoke(old,'--task','901').returncode
     assert json.loads(invoke('doctor','--no-planfix','--platforms','pc').stdout)['platforms']==['pc']
+    assert invoke('doctor','--checkout',str(home),'--expected-branch','develop').returncode
+    assert invoke('doctor','--checkout',str(home),'--expected-sha','19ac310').returncode
+    plan=[dict(id='C1',platforms=['pc'],expected='Б')]
+    run=dict(frontend='demo',backend='API',plan=plan,checks=[])
+    result=json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)
+    assert result['verdict']=='other' and result['gaps'] and result['passed']==0
+    run['checks']=[dict(id='C1',cells={'pc':dict(status='pass',detail='Б')})]
+    assert json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)['verdict']=='ok'
+    log=b'0 errors\n0 failed\n10 errors\nfailed: private\n'
+    markers=json.loads(invoke('summary','--stdin',raw=log).stdout)
+    assert not markers['complete'] and markers['markers']['error']['firstLines']==[3,4]
+    suite=dict(name='example',status='passed',assertionResults=[dict(status='passed')])
+    good=dict(numTotalTests=1,numPassedTests=1,numFailedTests=0,success=True,testResults=[suite])
+    def complete(data,expected=1,code=0):
+        result=invoke('summary','--stdin','--exit-code',str(code),'--expected-tests',str(expected),
+                      raw=json.dumps(data).encode())
+        return json.loads(result.stdout)['complete']
+    assert complete(good) and not complete(good,2) and not complete(good,code=1)
+    assert not complete(dict(good,testResults=[dict(name='suite',status='failed')]))
+    assert not complete(dict(good,numTotalTests=0,numPassedTests=0,testResults=[]),0)
+    assert not complete(dict(good,numPendingTests=1))
+    assert not complete(dict(good,numFailedTestSuites=1))
     assert state(home)==start
     assert invoke('--kit-version').stdout.strip()==(home/'qa-acceptance/VERSION').read_bytes().strip()
 

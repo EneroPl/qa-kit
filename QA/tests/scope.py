@@ -28,7 +28,7 @@ def pack(**values):
 
 
 def build(key, data=None, *options, bad=False):
-    args = ['build', '--task', key, *options]
+    args = ['build', '--html', '--task', key, *options]
     if data is not None:
         args.extend(['--file', pack(**data)])
     run(*args, bad=bad)
@@ -43,7 +43,7 @@ def targets(key):
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)/'QA'
     work.mkdir()
-    for item in ('qa.py', 'diagnostics.py', 'build.py', 'history.py', 'compact.py'):
+    for item in ('qa.py', 'diagnostics.py', 'build.py', 'history.py', 'compact.py', 'mdreport.py'):
         shutil.copyfile(root/item, work/item)
     for item in ('examples', 'templates'):
         shutil.copytree(root/item, work/item)

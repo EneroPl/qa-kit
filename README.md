@@ -1,6 +1,6 @@
 # QA Kit
 
-Комплект для приёмки задач в Codex. Навык `qa-acceptance` описывает проверки, Python CLI хранит результаты по задачам и собирает автономные HTML-отчёты.
+Комплект для приёмки задач в Codex. Навык `qa-acceptance` описывает проверки, Python CLI хранит факты и собирает Markdown-отчёты. Доступны автономная работа и [обмен с QA Hub](QA/qa-acceptance/references/hub.md).
 
 [Скачать выпуск](https://github.com/EneroPl/qa-kit/releases/latest) · [Команды QA](QA/README.md) · [Полная инструкция](QA-шаблон.md) · [История изменений](CHANGELOG.md)
 
@@ -26,6 +26,8 @@ python QA/scripts/kit.py status
 
 ## Обновление и откат
 
+**Для перехода с 1.1.x на 1.2.0** скачайте [новый kit.py](https://github.com/EneroPl/qa-kit/releases/download/v1.2.0/kit.py) в отдельную папку. Из корня рабочего проекта выполните `python <путь-к-новому-kit.py> install --workspace . --release 1.2.0`. Прежний установщик не принимает архив с новыми модулями. Настройки и рабочие данные сохраняются. Откройте новый чат Codex после обновления.
+
 Из корня проекта попросите Codex «Обнови QA Kit до последнего стабильного выпуска» или «Откати QA Kit на предыдущую версию». Команды для самостоятельного запуска
 
 ```powershell
@@ -47,6 +49,7 @@ python QA/scripts/kit.py update
 python scripts/sync_skill.py
 python tests/kit.py
 python tests/scope.py
+python tests/hub.py
 python tests/cli.py --browser
 python scripts/package_kit.py
 ```
@@ -63,7 +66,7 @@ python scripts/package_kit.py
 | Новые совместимые команды или возможности | MINOR, например 1.1.0 |
 | Несовместимое изменение интерфейса, данных или установки | MAJOR, например 2.0.0 |
 
-У комплекта и навыка общая версия. На каждую задачу приходится один рабочий HTML. После повторных проверок генератор обновляет тот же файл.
+У комплекта и навыка общая версия. Каждая задача использует один Markdown-файл. При обычных изменениях версия документа остаётся прежней. Повышение версии в QA Hub доступно по явной просьбе опубликовать новый полный ретест.
 
 [GitHub Actions](https://github.com/EneroPl/qa-kit/actions) запускает проверки для pull request в `main`, push в `main` и тегов `v*`. После успешных проверок на нужном коммите в `main` создайте и отправьте тег из корня чистого клона
 

@@ -5,6 +5,7 @@ from pathlib import Path
 P=Path(__file__).resolve().parent.parent
 def read(f):return json.loads(f.read_text('utf8'))
 def invoke(*args,bad=False):
+ if args[0] in ('build','update-bug','verify'):args=(*args,'--html')
  r=subprocess.run([sys.executable,'qa.py',*args],cwd=tmp,text=True,capture_output=True,encoding='utf8',env={**__import__('os').environ,'PYTHONIOENCODING':'utf8'})
  if (r.returncode!=0)!=bad:raise AssertionError(str(args)+r.stdout+r.stderr)
  return r.stdout
@@ -41,7 +42,7 @@ def check_retest_view():
 check_retest_view()
 with tempfile.TemporaryDirectory() as folder:
  tmp=Path(folder)
- for f in ['qa.py','history.py','build.py','compact.py','diagnostics.py']:shutil.copy2(P/f,tmp/f)
+ for f in ['qa.py','history.py','build.py','compact.py','diagnostics.py','mdreport.py']:shutil.copy2(P/f,tmp/f)
  shutil.copytree(P/'templates',tmp/'templates')
  invoke('init','--task','PC','--title','Учебный ПК','--platforms','pc','--no-planfix')
  sample=read(P/'examples/content.json')
@@ -73,7 +74,7 @@ with tempfile.TemporaryDirectory() as folder:
  # The next tests have their own registry, independent from the example.
  tmp2=tmp/'clean'
  tmp2.mkdir()
- for name in ['qa.py','history.py','build.py','compact.py','diagnostics.py']:shutil.copy2(P/name,tmp2/name)
+ for name in ['qa.py','history.py','build.py','compact.py','diagnostics.py','mdreport.py']:shutil.copy2(P/name,tmp2/name)
  shutil.copytree(P/'templates',tmp2/'templates')
  tmp=tmp2
  for k in ['999001','999002']:
@@ -204,14 +205,14 @@ with tempfile.TemporaryDirectory() as folder:
   # Exercise the reusable UI only with synthetic content from this temporary registry.
   standalone=tmp/'standalone'
   standalone.mkdir()
-  for module in ('qa.py','history.py','build.py','compact.py','diagnostics.py'):
+  for module in ('qa.py','history.py','build.py','compact.py','diagnostics.py','mdreport.py'):
    shutil.copyfile(tmp/module,standalone/module)
   detached=standalone/target.relative_to(tmp)
   detached.parent.mkdir(parents=True)
   shutil.copyfile(target,detached)
   status=json.loads(subprocess.check_output([sys.executable,'-X','utf8','qa.py','status','--task',k],cwd=standalone))
   assert detached.samefile(status['report']) and status['source'] is None
-  subprocess.run([sys.executable,'qa.py','update-bug','--task',k,'--bug',b['id'],'--platform','pc','--build','C','--status','Исправлен','--note','Проверка в HTML'],cwd=standalone,check=True)
+  subprocess.run([sys.executable,'qa.py','update-bug','--html','--task',k,'--bug',b['id'],'--platform','pc','--build','C','--status','Исправлен','--note','Проверка в HTML'],cwd=standalone,check=True)
   assert not (standalone/'tasks').exists() and 'Проверка в HTML' in detached.read_text('utf8')
   subprocess.run(['node',str(P/'tests/template.cjs'),str(pc),str(report),str(target),str(detached),str(pc.parents[2]/'regression/index.html')],check=True)
  assert read(tmp/'tasks'/k/'results.json')['release']=='34'

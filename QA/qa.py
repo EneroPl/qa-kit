@@ -56,6 +56,10 @@ def report_path(d,out=None):
 def load(k):
  d=read(source(k));need(d['task']==k,'ID задачи отличается от пути')
  check(d);return d
+def current_report(d):
+ import mdreport
+ md=mdreport.path_for(d)
+ return md if md.is_file() else report_path(d)
 def platform_scope(value):
  """An empty declaration means infer from facts. It never means all clients."""
  if value=='auto':return None
@@ -170,7 +174,7 @@ def check(d):
   refs=c.get('proofFiles',[])
   need(isinstance(refs,list) and all(isinstance(name,str) and name in controls for name in refs),'Проверьте ссылки на контрольные материалы '+c['id'])
   for k,v in c.get('cells',{}).items():
-   need(k in PLATFORMS and v['status'] in ('pass','note','fail','partial','unknown','na','blocked'),'Неверная ячейка '+c['id'])
+   need(k in PLATFORMS and v['status'] in ('pass','note','fail','partial','unknown','na','blocked','skip'),'Неверная ячейка '+c['id'])
    need(v.get('detail') and set(v.get('issues',[]))<=set(anchors),'Проверьте ссылки и факты '+c['id'])
  for item in d.get('controlMedia',[]):
   need(item['title'] and item['files'] and all(name in d['evidence'] and d['evidence'][name].get('view','all')=='all' for name in item['files']),'Проверьте контрольные снимки')
@@ -211,8 +215,12 @@ def regression_cases(d):
  excluded=read(path).get('nonDefaultDeviceCases',[]) if path.is_file() else []
  need(isinstance(excluded,list) and all(isinstance(x,str) for x in excluded),'Проверьте nonDefaultDeviceCases')
  links={b['id']:d['task']+'-'+b['criterion'] for b in d['issues']}
+ side={links[b['id']] for b in d['issues'] if b.get('incidental') or b.get('technical')}
+ direct={links[b['id']] for b in d['issues'] if not (b.get('incidental') or b.get('technical'))}
+ ignored=set(excluded)|(side-direct)
+ ignored.update(d['task']+'-'+c['id'] for c in d['checks'] if c.get('incidental') or c.get('technical') or str(c.get('task',d['task']))!=d['task'])
  for row in cases(d):
-  if row['id'] in excluded or not row['platforms']:continue
+  if row['id'] in ignored or not row['platforms'] or row['kind'] in ('Попутно','Техническое замечание'):continue
   if row['id'] in links:row['criterionId']=links[row['id']]
   yield row
 
@@ -299,7 +307,7 @@ def fill(d,extra):
  # A content pack can be applied repeatedly. Identity and retest history stay in the registry.
  if 'platforms' in extra:set_scope(d,extra['platforms'])
  if d.get('noPlanfix'):need(not extra.get('planfix') and not extra.get('planfixInfo'),'Planfix отключён для задачи')
- fields={'title','summary','planfix','planfixInfo','branch','frontend','backend','date','decision','recap','questions',
+ fields={'title','summary','planfix','planfixInfo','branch','frontend','backend','date','decision','verdict','recap','questions',
          'controlMedia','comparisons','tests','quickTests','references','provenance'}
  unknown=set(extra)-fields-{'issues','checks','media','platforms'}
  need(not unknown,'Неизвестные поля '+', '.join(sorted(unknown)))
@@ -330,7 +338,10 @@ def fill(d,extra):
  return d
 
 def main():
- p=argparse.ArgumentParser(description='Локальные проверки Yourgood.Planner')
+ if sys.argv[1:2]==['hub']:
+  import hub
+  return hub.main(sys.argv[2:])
+ p=argparse.ArgumentParser(description='Локальные проверки и Markdown. Команды сервера — qa.py hub --help')
  version_file=ROOT/'qa-acceptance'/'VERSION'
  p.add_argument('--kit-version',action='version',version=text(version_file).strip() if version_file.exists() else 'unknown',help='Показать версию комплекта')
  p.add_argument('command',choices='doctor summary status checkpoint init assign add save bank plan run cycle build record update-bug import-retest import-run diff verify'.split())
@@ -340,9 +351,11 @@ def main():
  p.add_argument('--no-planfix',action='store_true',help='Запретить работу с Planfix для задачи')
  p.add_argument('--ports',help='Порты локального стенда для doctor');p.add_argument('--sdk',type=Path)
  p.add_argument('--checkout',default=str(ROOT.parent/'frontend'))
- p.add_argument('--existing',action='store_true',help='Обновить только существующий HTML задачи')
+ p.add_argument('--existing',action='store_true',help='Обновить отчёт или перенести имеющийся HTML по фактам')
+ p.add_argument('--html',action='store_true',help='Режим совместимости с прежним генератором HTML')
+ p.add_argument('--reviewed',action='store_true',help='После сверки ручных изменений пересобрать Markdown из базы')
  # Old build commands may address the current file, but cannot create a numbered copy.
- p.add_argument('--version',type=int,help=argparse.SUPPRESS)
+ p.add_argument('--version',type=int,help='Известная версия при первом переносе в Markdown')
  p.add_argument('--retest',metavar='RUN_ID',help=argparse.SUPPRESS)
  p.add_argument('--file',type=Path);p.add_argument('--out',type=Path,help='Папка ранее созданного отчёта')
  p.add_argument('--bug');p.add_argument('--platform',choices=PLATFORMS);p.add_argument('--build');p.add_argument('--status',choices=STATUSES);p.add_argument('--note',default='');p.add_argument('--proof',type=Path,action='append',default=[])
@@ -366,13 +379,18 @@ def main():
   code(a.retest)
   a.existing=True
  if a.existing:need(cmd in ('build','cycle'),'Обновление всего отчёта доступно через build')
- if a.release:code(a.release)
+ if a.release:
+  import mdreport
+  if not re.fullmatch(mdreport.TAG,a.release):code(a.release)
+ if a.html:need(cmd in ('build','cycle','verify','update-bug'),'Здесь нельзя выбрать HTML')
+ if a.reviewed:need(cmd=='build' and a.existing and not a.html,'После сверки используйте build --existing --reviewed')
+ if a.out:need(a.html,'Markdown сохраняется только в папке задачи')
  if cmd in ('add','save','import-retest','import-run'):need(a.file,'Нужен --file')
  if cmd in ('save','update-bug'):need(a.version is None and not a.out,'В этом режиме нельзя выбирать версию или путь отчёта')
  if cmd not in ('bank','plan','run','import-run'):need(k,'Укажите --task')
  if cmd in ('status','checkpoint'):
   if cmd=='status' and not source(k).is_file():
-   path=report_path({'task':k,'title':''})
+   path=current_report({'task':k,'title':''})
    if path.is_file():
     print(inline(dict(task=k,report=str(path),source=None)))
     return
@@ -388,8 +406,8 @@ def main():
   pending=[c['id'] for c in d['checks'] if any(
    c.get('cells',{}).get(key,{}).get('status','unknown') in ('unknown','blocked','partial')
    for key in d['platforms'])]
-  path=report_path(d)
-  print(inline(dict(progress,report=str(path) if path.is_file() else None,branch=d['branch'],frontend=d.get('frontend'),backend=d.get('backend'),
+  path=current_report(d)
+  print(inline(dict(progress,report=str(path) if path.is_file() else None,release=d.get('release'),branch=d['branch'],frontend=d.get('frontend'),backend=d.get('backend'),
         platforms=list(d['platforms']),mode=d.get('platformMode','explicit'),noPlanfix=d.get('noPlanfix',False),
         checks=len(d['checks']),issues=len(d['issues']),retests=len(d['retests']),pending=len(pending),firstPending=pending[:10])))
   return
@@ -429,8 +447,12 @@ def main():
      attachments.append(dict(name=path.name,src='data:'+typ+';base64,'+base64.b64encode(path.read_bytes()).decode('ascii')))
     item=dict(uid=str(uuid.uuid4()),bug=a.bug,platform=a.platform,status=a.status,build=a.build,note=a.note,time=stamp(),proof=attachments)
     if cmd=='update-bug':
-     import build
-     build.update_bug(k,d,item)
+     import mdreport
+     if a.html:
+      need(not mdreport.path_for(d or {'task':k,'title':''}).exists(),'Активный отчёт уже в Markdown')
+      import build
+      build.update_bug(k,d,item)
+     else:mdreport.update_bug(k,d,item)
      return
     history.merge(d,dict(task=k,schema='yg-retest-1',entries=[item]))
    else:history.merge(d,read(a.file))
@@ -444,9 +466,16 @@ def main():
   need(all((c['id'],c['platform']) in valid and c['platform'] in PLATFORMS and c['status'] in ('pass','fail','blocked','skip') for c in payload['rows']),'Проверьте сценарии и статусы')
   save(BANK/'runs'/('manual-'+hashlib.sha256(a.file.read_bytes()).hexdigest()[:16]+'.json'),payload)
  elif cmd in ('cycle','build','save','diff','verify'):
-  import build
+  import mdreport
+  if cmd=='diff' or a.html:import build
   d=load(k)
+  if a.html:need(not mdreport.path_for(d).exists(),'Активный отчёт уже в Markdown')
   if cmd=='diff':print(json.dumps(build.diff(d),ensure_ascii=False,indent=2))
+  elif cmd=='verify' and not a.html:
+   path=mdreport.path_for(d)
+   meta,_=mdreport.parse(mdreport.decode(path.read_bytes()),k,version=a.version)
+   need(meta.get('Релиз')==(d.get('release') or None),'Проверьте привязку релиза')
+   print(path)
   elif cmd=='verify':build.verify(report_data(d),a.version,a.out)
   else:
    if cmd=='cycle':print('cycle теперь только собирает отчёт. Для прогона используйте run.')
@@ -465,6 +494,9 @@ def main():
    if cmd=='save':
     write_source(d)
     print('Сохранено без отчёта',source(k))
+    return
+   if not a.html:
+    mdreport.build(d,a.existing,a.version,a.reviewed)
     return
    build.publish(report_data(d),a.version,a.out,a.existing)
    if a.file or a.platforms or a.no_planfix or a.planfix:write_source(d)

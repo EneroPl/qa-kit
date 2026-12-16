@@ -1,0 +1,77 @@
+/* Shared controls and dialogs */
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+:root{--bg:#fff;color-scheme:light}
+html.dark{color-scheme:dark;--flag:#ffc494;--flag-bg:#442f24}
+body{margin:0;font-family:var(--font);overflow-wrap:anywhere;-webkit-text-size-adjust:100%}
+h1,h2,h3,h4,p,ol,ul,dl,dd,figure{margin:0}
+h1,h2,h3,h4,strong,b,th,.brand{color:var(--ink)}
+a{color:var(--blue);text-underline-offset:3px}
+button{font:inherit;color:inherit;cursor:pointer;background:none;border:0;padding:0}
+button:disabled{cursor:default}
+input{accent-color:var(--blue)}
+:focus-visible{outline-offset:3px}
+summary{cursor:pointer}
+.ico{flex-shrink:0;vertical-align:middle}
+header{position:sticky;top:0;z-index:10}
+.topline,.brand,h2,.dialoghead,.tools,.tool,.img-actions,.png,.save,.copy-png,.dialoghead button{display:flex;align-items:center}
+.brand,nav a,.png,.save{text-decoration:none}
+.branddot{color:var(--blue)}
+.dark .i-moon,html:not(.dark) .i-sun{display:none}
+.tools{gap:6px;flex-wrap:wrap}
+.tool,.img-actions :is(button,a),.save,.dialoghead :is(a,button){justify-content:center;gap:7px;min-height:34px;border-radius:7px;padding:6px 10px;font-size:13px;font-weight:600;color:var(--blue)}
+.tool:hover,.img-actions :is(button,a):hover,.save:hover,.dialoghead :is(a,button):hover{background:var(--cold)}
+.tool.copied,.copy-png.copied{color:var(--success);background:var(--good-bg)}
+#flash{position:fixed;left:50%;transform:translateX(-50%);bottom:24px;z-index:15;color:#fff;background:#1b2846;font-size:14px;padding:12px 18px;border-radius:9px;width:max-content;max-width:92vw;box-shadow:0 5px 18px #18213e25}
+dialog{padding:0;background:var(--panel);color:var(--body);border:none;border-radius:15px;max-width:96vw;max-height:94dvh;box-shadow:0 15px 70px #11182a33}
+dialog::backdrop{background:#101934bf}
+.dialoghead{gap:5px;padding:11px 16px;border-bottom:1px solid var(--line)}
+.dialoghead b{margin-right:auto;font-size:16px}
+.dialoghead button{min-width:34px;padding:6px}
+.dialoghead .close-photo,.dialoghead .pf-close{color:var(--muted)}
+.preview{overflow:auto}
+#planfix{width:min(780px,96vw)}
+#planfix[open],.pf-body{display:flex;flex-direction:column}
+.pf-body{padding:14px 20px 18px;min-height:0;gap:10px;overflow:auto}
+.scope-select,.pf-options,.pf-options label{display:flex;align-items:center;gap:8px;font-size:14px}
+.scope-select select{min-width:0;font:inherit;border:1px solid var(--border);border-radius:7px;padding:6px 9px;background:var(--panel);color:var(--ink)}
+.pf-options{gap:24px}.pf-options input{margin:0;width:16px;height:16px}
+.pf-preview{overflow:auto;max-height:58dvh;min-height:135px;border:1px solid var(--line);border-radius:8px;padding:18px 22px;color-scheme:light;background:#fff;color:#000}
+.pf-preview :is(p,strong,b){color:#000}
+.pf-preview :is(img,video){max-width:100%;height:auto}
+.pf-hint{font-size:13px;color:var(--muted)}
+.send-pf{color:#fff;background:var(--btn);padding:9px 13px}
+.send-pf:hover{background:var(--btnhi)}
+@media(max-width:540px){
+ .pf-body{padding:12px}.pf-preview{padding:13px}.dialoghead{padding:9px 11px}
+ .pf-body .tool{font-size:12px}.dialoghead b{font-size:14px}
+}
+/* One media grid for defects, scenarios and design questions. */
+.gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px 22px;margin-top:21px}
+.gallery:not(:has(>figure:not([data-tall]))){grid-template-columns:repeat(auto-fit,minmax(min(100%,224px),1fr))}
+.gallery figure{display:grid;grid-template-rows:subgrid;grid-row:span 2;min-width:0;row-gap:0}
+@supports not (grid-template-rows:subgrid){.gallery figure{grid-template-rows:1fr auto;grid-row:auto}}
+.gallery figcaption{align-self:start}
+.picture{display:flex;align-items:center;justify-content:center;padding:12px;border-radius:10px;background:var(--soft);cursor:zoom-in;width:100%;min-width:0}
+.picture img{display:block;object-fit:contain;width:auto;height:auto;max-width:100%;max-height:400px;box-shadow:0 2px 10px #16294814}
+.picture:hover{box-shadow:inset 0 0 0 1px var(--blue)}
+.picture:hover img{box-shadow:0 3px 12px #16294822}
+figure:target{outline:2px solid var(--blue);outline-offset:4px;border-radius:9px}
+figcaption{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;color:var(--muted);font-size:13px;line-height:1.45;padding-top:8px}
+figcaption b{font-weight:600;color:var(--body)}
+.img-actions,.film .save{flex:none;margin-top:-5px}
+.img-actions :is(button,a),.film .save{color:var(--muted);min-height:30px;font-size:12px;padding:4px 6px}
+.img-actions button{min-width:30px}.img-actions :is(button,a):hover,.film .save:hover{color:var(--blue)}
+.film{max-width:740px;margin:20px auto 0}
+.film video{display:block;width:100%;max-height:min(70vh,540px);background:#101625;object-fit:contain;border-radius:10px}
+.more-proofs{font-size:14px;padding:12px 0;border-bottom:1px solid var(--line)}
+.more-proofs summary,.shared-file{color:var(--blue);font-weight:600}
+.shared-file{display:inline-block;margin:12px 12px 0 0}
+@media(max-width:760px){
+ .gallery{gap:15px 12px;margin-top:16px}.picture{padding:8px}
+ .picture img{max-height:335px}.img-actions :is(button,a){padding-inline:4px}
+}
+@media(max-width:540px){
+ figcaption{flex-wrap:wrap;gap:5px}.img-actions,.film .save{margin:0}
+ .img-actions{gap:7px}.img-actions :is(button,a),.film .save{min-height:34px}
+}

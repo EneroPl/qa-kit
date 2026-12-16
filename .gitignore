@@ -1,0 +1,32 @@
+# Рабочие данные и локальная конфигурация
+LOCAL.md
+.python-path
+.skill-version
+.qa-installed.json
+.qa-kit/
+tasks/
+Отчёты/
+regression/
+archive/
+evidence/
+*.log
+*.tmp
+*.qa-tmp
+*.zip
+*.zip.sha256
+.env
+.env.*
+*.pem
+*.key
+
+# Окружения и инструменты
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+.codex/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

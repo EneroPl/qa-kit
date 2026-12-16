@@ -1,0 +1,44 @@
+.recording [hidden]{display:none!important}
+.stage{background:#fff;position:relative}
+.mat,.native{display:flex;align-items:center;justify-content:center;background:#e6edef;overflow:hidden}
+.viewfinder{display:block;position:relative;cursor:pointer;overflow:hidden;aspect-ratio:var(--ratio);width:min(100%,var(--limit),calc(max(230px,100vh - 265px)*var(--ratio)));background:white;outline-offset:-3px}
+.viewfinder .frame{position:absolute;top:0;left:0;display:block;width:var(--full);height:auto;max-width:none;pointer-events:none}
+.native video{width:min(100%,var(--limit),calc(max(230px,100vh - 265px)*var(--ratio)));height:auto;aspect-ratio:var(--ratio);max-height:none;object-fit:contain;background:white}
+.playerbar,.underbar{display:flex;align-items:center;gap:14px;padding:9px 14px}
+.playerbar{background:#172f3e;color:white}
+.playerbar button{color:white;flex:none;width:32px;height:32px;display:grid;place-items:center;border-radius:6px}
+.playerbar button:hover{background:#355467}.playerbar .go{background:#057566}
+.playerbar input{min-width:22px;display:block;flex:1;cursor:pointer;accent-color:#65dcc0;padding:0;margin:0;height:24px}
+.clock{white-space:nowrap;font-size:13px;font-variant-numeric:tabular-nums;font-weight:550}
+.go .stop,.running .go .ico{display:none}.running .go .stop{display:block}
+.underbar{align-items:baseline;justify-content:space-between;border-top:1px solid var(--line);padding:11px 15px;min-height:51px;font-size:14px}
+.underbar .note{color:#2a4756;font-weight:545}.switch{color:var(--teal);font-size:13px;text-decoration:underline;text-underline-offset:3px;flex-shrink:0}
+body.expanded{overflow:hidden}
+.stage.big{position:fixed;inset:0;z-index:80;background:#0e2532;display:flex;flex-direction:column;justify-content:center}
+.stage.big .mat{background:#0e2532;flex:1}
+.stage.big .viewfinder{width:min(100%,calc((100dvh - 145px)*var(--ratio)))}
+.stage.big .underbar{background:white}.stage.big .playerbar{padding:14px 4%}
+.stage.big .expand{background:#395269}.stage.big .expand svg{transform:scale(.72)}
+@media(max-width:600px){.underbar{gap:7px;padding:9px 10px;flex-wrap:wrap}.playerbar{padding:7px;gap:8px}.clock{font-size:12px}.underbar .note{font-size:13px}.switch{font-size:12px}.film.recording figcaption{padding:10px}.viewfinder{outline-offset:-2px}}
+.times{display:flex;align-items:center;flex-wrap:wrap;font-size:13px;color:var(--muted);padding:9px 14px;gap:7px 14px;border-bottom:1px solid var(--line);background:var(--surface)}
+.jump-time{display:inline-flex;gap:6px;align-items:baseline;color:var(--teal);font-weight:500}.jump-time:hover{text-decoration:underline}
+.jump-time b{color:var(--teal);font-weight:650;font-variant-numeric:tabular-nums}
+.widths{align-items:stretch}.widths .picture img{max-width:100%}.widths figure:first-child .picture img{width:90.58%}
+.diff{padding:13px 15px;border:1px solid var(--line);border-radius:10px;margin-top:14px}
+.diffbody{margin-top:12px}.diffbody p{font-size:14px}
+.keyline,.edge{display:flex;gap:8px;justify-content:space-between;align-items:center;font-size:13px;color:var(--muted)}
+.keyline{margin:12px auto 8px}.keyline label{display:flex;align-items:center;gap:4px;cursor:pointer}
+.split{width:100%;position:relative;background:white;overflow:hidden;cursor:ew-resize;touch-action:pan-y;border-radius:8px;box-shadow:0 0 0 1px var(--line)}
+.overlay-layer{position:absolute;inset:0;background:white;pointer-events:none}
+.overlay-layer img{width:100%;height:auto;position:absolute;left:0;display:block}
+.overlay-layer.mock{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+.region{position:absolute;border:2px dashed #b4471d;border-radius:9px}.mock .region{border-color:#087866}
+.no-region .region{display:none}.divider{position:absolute;background:#132e43;left:var(--split);top:0;bottom:0;width:2px;box-shadow:0 0 0 1px #ffffff9e}
+.splitbar{display:block;margin:9px 0 1px;width:100%;height:25px;cursor:ew-resize}input{accent-color:var(--teal)}
+.edge button{color:var(--teal);padding:7px 1px}.edge button:hover{text-decoration:underline}
+.watch{display:flex;align-items:center;gap:6px;font-size:13px}
+.stage,.underbar{background:white}
+.nativeclip video{max-width:100%}
+.findings summary{cursor:pointer}
+.findings dl>div{margin-top:8px}
+.findings dt{font-weight:600}

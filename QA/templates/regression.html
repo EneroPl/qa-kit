@@ -1,0 +1,58 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Регресс · Yourgood.Planner</title><style>
+*{box-sizing:border-box}body{margin:0;background:#f4f7f9;color:#173448;font:15px/1.5 "Segoe UI",system-ui,sans-serif}main{max-width:1110px;margin:auto;padding:28px 24px 60px}h1{font-size:clamp(26px,4vw,40px);letter-spacing:-.045em;margin:4px 0}small,.muted{color:#536d7d}header{border-bottom:1px solid #d7e0e5;background:white}header div{max-width:1110px;margin:auto;padding:16px 24px;color:#00675f;font-weight:700}button,select,input,textarea{font:inherit;color:inherit;background:white;padding:8px 12px;border:1px solid #bfd0da;border-radius:8px;max-width:100%}input[type=checkbox]{accent-color:#00685d}button,select,summary{cursor:pointer}button:hover,summary:hover{color:#00796e}button.primary{background:#00695e;color:white;border-color:#00695e}#filters,.row,.answers{display:flex;gap:10px;align-items:center;flex-wrap:wrap}#filters{margin-top:14px}#filters input[type=search]{flex:1 1 170px}#bar{padding:15px 0;background:#f4f7f9;position:sticky;top:0;z-index:1}progress{display:block;accent-color:#00786a;height:10px;width:100%;margin-top:8px}article,.box{padding:17px 20px;background:white;border:1px solid #d4e0e5;border-radius:13px;margin-bottom:12px}summary{font-weight:650}summary small{display:inline-block;min-width:144px;font-weight:500}summary em{float:right;font-style:normal;font-size:13px;margin-left:8px;color:#00685d}.desc{white-space:pre-line;margin:6px 0 14px}.answers{margin:9px 0}.answers b{width:120px}.answers input{min-width:160px;flex:1}label{display:flex;gap:6px;align-items:center}.box h2{font-size:18px;margin:0 0 8px}.fail{color:#a63124}.pass{color:#00685d}a{color:#00685d}#msg{font-weight:600}#auto:empty{display:none}@media(max-width:680px){main{padding:15px 12px}#bar{position:static}article{padding:14px}.answers{border-top:1px solid #e4ecef;padding-top:9px}summary em{float:none}summary small{display:block}}@media(prefers-color-scheme:dark){body,#bar{background:#101f2a;color:#e8f4f5}article,.box,header,button,select,input{background:#192e3b;border-color:#34505f}header div,a,summary em,.pass{color:#7cdec8}small,.muted{color:#b9cbd4}.fail{color:#ff9986}}
+</style><header><div>Yourgood.Planner　/　База регрессии</div></header><main>
+<h1>Регресс по релизу</h1><p class="muted">Выберите релиз и сборку. В быстром прогоне остаются ключевые пользовательские сценарии и дефекты P0–P2. Статус каждого устройства отмечайте по факту проверки.</p>
+<section id="auto" class="box"></section>
+<section class="box"><div class="row"><input id="build" aria-label="Сборка и стенд" placeholder="Стенд и сборка" size="29"><button id="fresh">Новый прогон</button><button id="export" class="primary">Скачать результаты</button><button id="open">Открыть прогон</button><input id="file" type="file" accept=".json" hidden><button id="hist">История</button></div><p id="msg" role="status"></p><small>Черновик сохраняется в браузере. Перед новым прогоном сохраните JSON для переноса на другой компьютер.</small></section>
+<div id="history" hidden class="box"></div><div id="filters"><select aria-label="Релиз" id="rel"><option value="">Все релизы</option><option value="-">Без релиза</option></select><select aria-label="Задача" id="task"><option value="">Все задачи</option></select><select aria-label="Платформа" id="plat"><option value="">Все платформы</option></select><input type="search" id="find" placeholder="Найти проверку"><label><input id="fast" type="checkbox">Быстрый</label><label><input id="pending" type="checkbox">Осталось</label></div>
+<div id="bar"><div class="row"><b id="sum"></b><span id="note"></span></div><progress id="progress"></progress></div><div id="list"></div></main>
+<script>
+const data=@@DATA@@, $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[<>&"]/g,x=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[x]));
+const names={pc:'ПК',mobile:'Моб. веб',a14:'Android 14',a16:'Android 16'},statuses={skip:'Не проверено',pass:'Пройдено',fail:'Ошибка',blocked:'Блокер'};
+function option(id,value,t){$(id).add(new Option(t,value))}
+for(let r of data.releases)option('rel',r,'Релиз '+r);for(let t of new Set(data.cases.map(c=>c.task)))option('task',t,'№'+t);
+const storage='yg-reg-v1:'+location.pathname,empty=()=>({id:Date.now(),build:'',entries:{}});let state=empty(),archive=[];
+try{const cached=JSON.parse(localStorage.getItem(storage));if(cached){state=cached.state;archive=cached.archive}}catch{}
+function keep(){try{localStorage.setItem(storage,JSON.stringify({state,archive}))}catch{$('msg').textContent='Хранилище недоступно. Скачайте JSON.'}}
+const id=(c,p)=>c.id+'|'+p;
+let scope=[];
+function render(){
+ const items=data.cases.filter(c=>(!$('rel').value||$('rel').value===String(c.release??'-'))&&(!$('task').value||$('task').value===c.task)&&(!$('fast').checked||c.smoke)&&[c.id,c.criterionId,c.title,c.taskTitle,c.actions,c.expected].join(' ').toLowerCase().includes($('find').value.toLowerCase()));
+ const selected=$('plat').value,active=new Set(items.flatMap(c=>c.platforms));
+ const choices=Object.entries(names).filter(([k])=>active.has(k));
+ const key=choices.map(([k])=>k).join(',');
+ if($('plat').dataset.keys!==key){
+  $('plat').dataset.keys=key;$('plat').options.length=1;
+  for(const [k,v] of choices)option('plat',k,v);
+  if(choices.length>1&&active.has(selected))$('plat').value=selected;
+  $('plat').hidden=choices.length<2
+ }
+ const prev=new Set([...document.querySelectorAll('details[open]')].map(e=>e.id));
+ let html='',count=0,done=0,errors=0,blocked=0;scope=[];
+ for(let c of items){
+  let lines='',n=0;const platforms=c.platforms.filter(p=>!$('plat').value||$('plat').value===p);if(!platforms.length)continue;
+  for(let p of platforms){
+   let key=id(c,p),record=state.entries[key]||{},st=record.status||'skip';scope.push({id:c.id,platform:p,status:st,comment:record.comment||''});
+   done+=st!=='skip';errors+=st==='fail';blocked+=st==='blocked';n+=st!=='skip';
+   if($('pending').checked&&st!=='skip')continue;
+   lines+='<div class="answers" data-key="'+esc(key)+'"><b>'+names[p]+'</b><select aria-label="Результат '+names[p]+'" class="'+esc(st)+'">'+Object.entries(statuses).map(([s,t])=>'<option value="'+s+'" '+(st===s?'selected':'')+'>'+t+'</option>').join('')+'</select><input aria-label="Комментарий" placeholder="Наблюдение или ссылка на баг" value="'+esc(record.comment)+'"></div>'
+  }
+  if(!lines)continue;
+  count++;const v=$('plat').value?c.variants?.[['pc','mobile'].includes($('plat').value)?'web':'app']:null;
+  html+='<article><details id="'+esc(c.id)+'" '+(prev.has(c.id)?'open':'')+'><summary><small>'+esc(c.id)+'</small>'+esc(c.title)+'<em>'+n+' / '+platforms.length+'</em></summary><p class="muted">'+esc(c.taskTitle)+' · '+esc(c.kind)+' · '+(c.release?'Релиз '+esc(c.release):'Без релиза')+(c.smoke?' · Быстрый':'')+(c.criterionId?' · Критерий '+esc(c.criterionId):'')+'</p><p>'+esc(c.pre)+'</p><b>Действия</b><div class="desc">'+esc(v?v.steps.join('\n'):c.actions)+'</div><b>Ожидаемый результат</b><p class="desc">'+esc(v?.expected||c.expected)+'</p>'+lines+'</details></article>';
+ }
+ $('list').innerHTML=html||'<div class="box">'+(scope.length?'В этой выборке все проверки отмечены.':'По фильтрам нет сценариев. Проверьте назначение задач релизу.')+'</div>';
+ $('sum').textContent='Сценариев на экране '+count+' · Отмечено '+done+' из '+scope.length+' проверок';$('note').textContent='Ошибок '+errors+' · Блокеров '+blocked;
+ $('progress').max=scope.length||1;$('progress').value=done;$('build').value=state.build;
+}
+$('list').oninput=e=>{let row=e.target.closest('[data-key]');if(!row)return;state.entries[row.dataset.key]={status:row.querySelector('select').value,comment:row.querySelector('input').value};keep();if(e.target.tagName==='SELECT')render()};
+$('filters').oninput=render;$('build').oninput=e=>{state.build=e.target.value;keep()};
+function snapshot(){archive.unshift(state);state=empty();keep();render()}
+$('fresh').onclick=()=>{if(Object.keys(state.entries).length&&!confirm('Отправить текущий прогон в локальную историю и начать новый?'))return;snapshot();$('history').hidden=true};
+$('hist').onclick=()=>{const f=$('history');f.hidden=!f.hidden;f.replaceChildren();if(!archive.length)f.textContent='Предыдущих прогонов пока нет.';for(const r of archive){let b=document.createElement('button');b.textContent=(r.build||'Без сборки')+' · '+new Date(r.id).toLocaleString('ru');b.onclick=()=>{const current=state;state=r;archive=archive.filter(i=>i!==r);archive.unshift(current);keep();render();f.hidden=true};f.append(b)}};
+$('export').onclick=()=>{render();if(!state.build.trim()||!scope.length){$('msg').textContent='Укажите сборку и выберите сценарии.';return}
+ const a=document.createElement('a');a.download='regression-'+state.id+'.json';a.href=URL.createObjectURL(new Blob([JSON.stringify({schema:'yg-regression-1',date:new Date(),build:state.build,rows:scope},null,2)],{type:'application/json'}));a.click();setTimeout(()=>URL.revokeObjectURL(a.href),20000);$('msg').textContent='Сохранена выборка из '+scope.length+' проверок.'};
+$('open').onclick=()=>$('file').click();$('file').onchange=async e=>{try{let r=JSON.parse(await e.target.files[0].text());if(r.schema!=='yg-regression-1'||!r.rows.every(x=>Object.hasOwn(statuses,x.status)&&data.cases.some(c=>c.id===x.id&&c.platforms.includes(x.platform))))throw Error();snapshot();state.build=r.build;for(let x of r.rows)state.entries[x.id+'|'+x.platform]=x;keep();render();$('msg').textContent='Загружено '+r.rows.length}catch{$('msg').textContent='Проверьте файл и состав выбранной базы.'}e.target.value=''};
+let a=data.auto;if(a){$('auto').innerHTML='<h2>Профильные автотесты · '+esc(a.status)+'</h2><b>'+esc(a.passed??'—')+' из '+esc(a.total??'—')+'</b> · '+esc(a.commit?.slice(0,10)||'Без сборки')+' · '+esc(a.time)+'<p>Автотесты учитываются отдельно. Устройства требуют проверки в интерфейсе.</p>'}render()
+</script></html>

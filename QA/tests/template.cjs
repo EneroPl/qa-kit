@@ -1,0 +1,190 @@
+// Run only when changing the shared layout or investigating an actual report defect.
+const fs=require('node:fs')
+const {chromium}=require(process.env.QA_PLAYWRIGHT||'playwright')
+const assert=require('node:assert/strict'),path=require('node:path')
+;(async()=>{
+ const files=process.argv.slice(2)
+ assert(files.length,'Pass one or more synthetic examples for the template')
+ const browser=await chromium.launch({channel:process.env.QA_BROWSER||'chrome'})
+ try {
+ for(const file of files){
+  const ctx=await browser.newContext({viewport:{width:1280,height:900}})
+  const p=await ctx.newPage(),failures=[]
+  p.on('pageerror',e=>failures.push(e.message))
+  p.on('request',r=>{if(/^http/.test(r.url()))failures.push('network request')})
+  // Use a disposable training example, never the user's published report.
+  const example=fs.readFileSync(file,'utf8')
+  await p.setContent(example,{waitUntil:'domcontentloaded'})
+  if(path.basename(file)==='index.html'){
+    const regression=await p.evaluate(()=>{
+      const select=document.querySelector('#plat'),task=document.querySelector('#task')
+      const initial=Array.from(select.options,x=>x.value)
+      select.value='mobile';task.value='PC';task.dispatchEvent(new Event('input',{bubbles:true}))
+      return {initial,hidden:select.hidden,remaining:Array.from(select.options,x=>x.value),rows:document.querySelectorAll('.answers').length,
+              linked:document.querySelector('#list').textContent.includes('Критерий PC-C-01')}
+    })
+    assert.deepEqual(regression,{initial:['','pc','mobile'],hidden:true,remaining:['','pc'],rows:2,linked:true})
+    assert.deepEqual(failures,[])
+    await ctx.close()
+    console.log('Regression platform filter and related IDs ok')
+    continue
+  }
+  const stats=await p.evaluate(async()=>{
+    const one=(s,r=document)=>r.querySelector(s),all=(s,r=document)=>[...r.querySelectorAll(s)]
+    const cards=all('.bug'), problems=[]
+    const check=(ok,msg)=>{if(!ok)problems.push(msg)}
+    check(window.QAtools,'Missing JS')
+    check(one('#overview'),'QA')
+    if(cards.length)one('#fold-all').click()
+    const db=JSON.parse(one('#registry').textContent)
+    if(db.task==='PC'){
+      check(one('#platform-filter').parentElement.hidden,'single client filter')
+      check(all('thead th[data-platform]').map(t=>t.dataset.platform).join()==='pc','pc-only')
+      check(!document.body.innerText.includes('Planfix')&&!document.body.innerText.includes('Не подтверждена'),'unavailable data')
+    }
+    if(db.task==='999002')check(all('thead th[data-platform]').length===4&&one('.copy-pf').textContent.includes('Planfix'),'full scope')
+    const select=(selector,val)=>{const el=one(selector);el.value=val;el.dispatchEvent(new Event('change'))}
+    if(db.checks.length){
+      const filters=all('#state-filter option').map(t=>t.value)
+      const rows=all('.check-sheet tbody')
+      check(rows.length===db.checks.length,'check rows')
+      for(const opt of all('#platform-filter option')){
+        select('#platform-filter',opt.value)
+        for(const state of filters){
+          select('#state-filter',state)
+          const keys=opt.value?[opt.value]:Object.keys(db.platforms)
+          const shouldSee=db.checks.map(c=>!state||keys.some(k=>(c.cells?.[k]?.status||'unknown')===state))
+          check(rows.every((tr,i)=>tr.hidden!==shouldSee[i]),'filters '+opt.value+'/'+state)
+          check(one('.no-cases').hidden===shouldSee.some(Boolean),'empty results')
+          check(all('td[data-state]:not([hidden])',rows[0]).length===keys.length,'columns')
+        }
+      }
+      select('#platform-filter','');select('#state-filter','')
+      const toggle=one('button',rows[0]);toggle.click()
+      check(one('tr+tr',rows[0]).innerText.includes(db.checks[0].expected),'expanded details')
+      toggle.click()
+    }
+    check(!one('#media,.album,.zip-all,.zip-one,.zip-view,.print,.full-md,.card-files'),'removed controls')
+    const rowWithProof=one('.case-details .picture')?.closest('tbody')
+    const photos=rowWithProof?all('.picture',rowWithProof):[]
+    if(rowWithProof){
+      one('.scenario button',rowWithProof).click()
+      check(photos[0].getClientRects().length,'inline media')
+    }
+    if(photos.length>1){
+      photos[0].click();one('[data-move="1"]').click()
+      check(one('#viewer').open&&one('#viewer .png').download===one('a.png',photos[1].closest('figure')).download,'viewer navigation')
+      one('#viewer .preview img').click()
+      check(one('#viewer .preview').classList.contains('zoom'),'zoom')
+      one('#viewer .close-photo').click()
+    }
+
+    if(rowWithProof)one('.scenario button',rowWithProof).click()
+    for(const link of all('.shared-file')){
+      link.click()
+      await new Promise(r=>requestAnimationFrame(r))
+      check(one(link.hash)?.offsetWidth,'hidden proof '+link.hash)
+    }
+    let options=0,features=0
+    for(const b of cards){
+      one('.open-pf',b).click()
+      const scope=one('#pf-scope')
+      check(scope.value==='all','scope')
+      for(const mode of b.classList.contains('dual')?['all','web','app']:['all']){
+        scope.value=mode
+        const group=mode==='all'?b:one('.device-body[data-view="'+mode+'"]',b)
+        for(const image of [true,false])for(const movie of [true,false]){
+          one('#pf-images').checked=image;one('#pf-video').checked=movie
+          scope.dispatchEvent(new Event('change'))
+          const {plain,html}=QAtools.restoreScope()
+          const shots=image?all('a.png[download]',group).length:0
+          const videos=movie?all('a.save[download]',group).length:0
+          check(one('#pf-images').parentElement.hidden===!one('a.png[download]',group),'image control '+b.id)
+          check(one('#pf-video').parentElement.hidden===!one('a.save[download]',group),'video control '+b.id)
+          check(all('.pf-preview img').length===shots&&all('.pf-preview video').length===videos,'media '+b.id)
+          check(!/[(](фронт|бек|бэк)[)]/i.test(plain.split('\n')[0])&&!/color:(?!#000)/.test(html),'format '+b.id)
+          check((shots||!plain.includes('Скриншот '))&&(videos||!plain.includes('Видео ')),'captions '+b.id)
+          check(plain.includes('Фактический результат')&&plain.includes('Ожидаемый результат')&&plain.includes('Воспроизведение'),'fields '+b.id)
+          options++
+        }
+      }
+      one('.pf-close').click()
+      for(const tab of all('[role=tab]',b)){
+        tab.click()
+        check(all('[role=tabpanel]:not([hidden])',b).length===1&&document.getElementById(tab.getAttribute('aria-controls')).getClientRects().length,'tab '+b.id)
+        features++
+        for(const pair of all('.pair11',b)){
+          if(tab.dataset.view!=='pixels')continue
+          for(let i=0;i<70&&pair.dataset.ready==='loading';i++)await new Promise(r=>setTimeout(r,40))
+          const data=JSON.parse(one('#registry').textContent)
+          check(Number(one('.score11',pair).dataset.count)===data.comparisons[+pair.dataset.compare].changed,'diff '+b.id)
+        }
+      }
+      one('[role=tab]',b).click()
+    }
+    for(const a of all('figure a[download]'))check(a.href.startsWith('data:'),'download '+a.download)
+    for(const img of all('main figure img[src]')){img.loading='eager';await img.decode();check(img.naturalWidth===+img.getAttribute('width'),'image width')}
+    let clip=''
+    Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{clip=text}}})
+    for(const q of all('article.question')){
+      one('.plain-question',q).click()
+      check(clip===all('h3,p',q).map(n=>n.innerText.trim()).filter(Boolean).join('\n\n'),'plain')
+    }
+    return {bugs:cards.length,options,features,problems}
+  })
+  assert.deepEqual(stats.problems,[])
+  for(const width of [360,375,412,768,1001,1366]){
+   await p.setViewportSize({width,height:850})
+   const bad=await p.evaluate(()=>{
+    const faults=[]
+    function checkGallery(scope){
+     for(const grid of scope.querySelectorAll('.gallery')){
+      if(grid.children.length<2||!grid.offsetWidth)continue
+      const [a,b,c]=[...grid.children].map(f=>f.getBoundingClientRect())
+      if(innerWidth>=768&&(Math.abs(a.top-b.top)>1||a.right>b.left))faults.push('pair '+grid.parentElement.id)
+      if(c&&innerWidth>=1300&&Math.abs(c.top-a.top)>1)faults.push('trio')
+      if(innerWidth<=412&&b.top<a.bottom)faults.push('narrow gallery')
+      for(const el of grid.querySelectorAll('img,figcaption')){
+        const box=el.getBoundingClientRect(),parent=el.closest('figure').getBoundingClientRect()
+        if(box.left<parent.left-1||box.right>parent.right+1)faults.push('image overflow')
+      }
+     }
+    }
+    for(let i=0;i<2;i++){
+     document.querySelector('.night').click()
+     if(document.documentElement.scrollWidth>innerWidth)faults.push('page')
+     const overview=document.querySelector('#overview')
+     if(!overview?.offsetWidth || overview.closest('details') || document.querySelector('.outcome')?.closest('details'))faults.push('summary hidden')
+     for(const link of document.querySelectorAll('.task-meta a,.report-info a')){
+       const box=link.getBoundingClientRect()
+       if(!box.width||box.right>innerWidth+1||link.protocol!=='https:')faults.push('reference '+link.textContent)
+     }
+     for(const elem of document.querySelectorAll('.scenario button')){
+       if(elem.getAttribute('aria-expanded')==='true')elem.click()
+       elem.click()
+       if(document.documentElement.scrollWidth>innerWidth)faults.push('expanded '+elem.textContent.slice(0,28))
+       checkGallery(elem.closest('tbody'));elem.click()
+     }
+     for(const card of document.querySelectorAll('.bug')){
+      for(const tab of card.querySelectorAll('[role=tab]')){
+       tab.click()
+       if(document.documentElement.scrollWidth>innerWidth)faults.push(card.id+' '+tab.dataset.view)
+       checkGallery(card)
+       for(const f of card.querySelectorAll('figure')){
+        const caption=f.querySelector('figcaption'),media=f.querySelector('button.picture,video')
+        if(caption&&media&&media.getClientRects().length&&media.getBoundingClientRect().bottom>caption.getBoundingClientRect().top+1)faults.push(f.id+' overlap')
+       }
+      }
+      card.querySelector('[role=tab]').click()
+     }
+    }
+    return [...new Set(faults)]
+   })
+   assert.deepEqual(bad,[],String(width)+'px '+bad.join())
+  }
+  assert.deepEqual(failures,[])
+  console.log(path.basename(file),stats.bugs,'cards',stats.options,'Planfix',stats.features,'tabs','ok')
+  await ctx.close()
+ }
+ }finally{await browser.close()}
+})().catch(err=>{console.error(err.stack?.slice(0,850));process.exitCode=1})

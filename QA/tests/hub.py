@@ -442,7 +442,9 @@ def materials_test(root,s):
     assert s.calls[start:]==[('GET',s.material_path)]
     image=call('get',run)
     path=Path(image['path'])
-    assert path.name=='IMG-02.gif' and path.read_bytes()==gif and path.parent.parent==root
+    assert path.name=='IMG-02.gif' and path.read_bytes()==gif
+    # Windows short paths and macOS /var aliases can name the same temporary directory.
+    assert path.parent.parent.samefile(root)
     assert set(image)=={'id','mime','size','path'} and list(path.parent.iterdir())==[path]
     assert call('get',run)==image
     binary=[p for method,p in s.calls[start:] if p!=s.material_path]

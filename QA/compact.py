@@ -170,6 +170,34 @@ def timeline(d,r,current,previous):
  E.SubElement(initial,'p').text=r['variants']['all']['reproduced']
  return container
 
+def refresh_retest(b,book,issue):
+ """Refresh the status and history in a single existing report card."""
+ label=cls(b,'bug-label')
+ for child in list(label):
+  if child.tag=='small' or 'rt-link' in child.classes or 'rt-badge' in child.classes:label.remove(child)
+ current,previous=retest_rows(book,issue)
+ retest_link(b,current)
+ anchor=issue['anchor']
+ tabs=b.xpath('.//*[@role="tablist"]')[0]
+ history_id=anchor+'-history'
+ old=b.xpath('.//*[@data-page="history"]')
+ if not old:
+  button=el('<button type="button" data-view="history" role="tab" tabindex="-1" aria-selected="false">Ретесты</button>')
+  button.set('id',history_id+'-tab');button.set('aria-controls',history_id)
+  tabs.xpath('./button[@data-view="regress"]')[0].addprevious(button)
+ panel=timeline(book,issue,current,previous)
+ panel.attrib.update({'id':history_id,'class':'records11 extra11','role':'tabpanel',
+                      'data-page':'history','aria-labelledby':history_id+'-tab','hidden':''})
+ if old:
+  initial=old[0].find('./details[@class="rt-initial"]')
+  if initial is not None:panel.replace(panel[-1],initial)
+  old[0].getparent().replace(old[0],panel)
+ else:
+  b.xpath('.//*[@data-page="regress"]')[0].addprevious(panel)
+  matrix=cls(b,'scoped-grid')
+  head=E.Element('h4');head.text='Первичная проверка · '+human_date(book.get('initialDate') or book['date'])
+  matrix.insert(0,head)
+
 def regression(d,r,c):
  v=r['variants']['all']
  div=el('<div class="run11"><h4>Как проверить исправление</h4><ol></ol></div>')
@@ -280,7 +308,7 @@ def icon(kind):
  }
  return el('<svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="'+paths[kind]+'"></path></svg>')
 
-def cover(d,sections,ver):
+def cover(d,sections):
  data=d.get('recap',{});info=d.get('planfixInfo') or {}
  root=el('<section id="overview" class="cover"><div class="intro"></div></section>')
  main=root[0]
@@ -302,7 +330,6 @@ def cover(d,sections,ver):
  stamp=E.SubElement(main,'div',{'class':'dates'})
  E.SubElement(stamp,'span').text='Проверка '+human_date(d.get('date'))
  if info:E.SubElement(stamp,'span').text='Planfix на '+human_date(info['asOf'])
- E.SubElement(stamp,'span').text='Отчёт v'+str(ver)
  decision=data.get('decision') or d.get('decision') or 'Приёмка не завершена'
  # The verdict comes from the QA recommendation, never from the tracker or a test count.
  mood='plain'
@@ -478,11 +505,11 @@ def other_proofs(root,d,placed):
    part=more(block.findtext('h3') or 'Снимки')
    for item in galleries:part.append(item)
 
-def structure(d,report,run,ver):
+def structure(d,report,run):
  root=el('<main></main>')
  nav=el('<nav aria-label="Содержание"><a class="group" href="#overview">Итог</a></nav>')
  sections=groups(d);data=d.get('recap',{})
- root.append(cover(d,sections,ver))
+ root.append(cover(d,sections))
  bugs={row['anchor']:row for row in sections['dev']+sections['other']}
  risks={k:t for k,t in data.get('risks',[]) if k in bugs}
  top=el('<div class="takeaway"></div>')
@@ -565,16 +592,16 @@ def prepare_assets(d,root):
    prev.append(group[0]);group.getparent().remove(group)
  return encode
 
-def page_compact(d,ver,report,run):
+def page_compact(d,report,run):
  src=controls(d,'full.html')
- root,nav=structure(d,report,run,ver)
+ root,nav=structure(d,report,run)
  getdata=prepare_assets(d,root)
  fold_media(root)
  reduced=[{key:r[key] for key in ('id','anchor','title','criterion','priority','severity','platforms','summary','attachments','visual','incidental','technical') if key in r} for r in d['issues']]
- payload={k:d.get(k) for k in ['task','title','release','date','branch','frontend','backend','checks','platforms','retests']}
- payload.update(issues=reduced,comparisons=report,version=ver,full=True,cases=list(cases(d)),statuses=STATUSES,auto=run)
+ payload={k:d.get(k) for k in ['task','title','release','date','initialDate','branch','frontend','backend','checks','platforms','retests']}
+ payload.update(issues=reduced,comparisons=report,full=True,cases=list(cases(d)),statuses=STATUSES,auto=run)
  chrome=H.fromstring(src)
- chrome.xpath('//title')[0].text=d['title']+' · №'+d['task']+' · '+'Отчёт'+' v'+str(ver)
+ chrome.xpath('//title')[0].text=d['title']+' · №'+d['task']+' · Отчёт QA'
  src=html(chrome)
  src=src.replace('<main>@@content@@</main>',html(root)).replace('<nav aria-label="Содержание">@@index@@</nav>',html(nav))
  need('@@content@@' not in src and '@@index@@' not in src,'Шаблон не подставлен')

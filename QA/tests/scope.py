@@ -33,7 +33,7 @@ def build(key, data=None, *options, bad=False):
         args.extend(['--file', pack(**data)])
     run(*args, bad=bad)
     if not bad:
-        return html.fromstring(next((work/'Отчёты').glob(f'{key} — */{key}-Report-v1.html')).read_text('utf8'))
+        return html.fromstring(next((work/'Отчёты').glob(f'{key} — */{key}-Report.html')).read_text('utf8'))
 
 
 def targets(key):

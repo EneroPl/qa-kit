@@ -1,9 +1,9 @@
 (()=>{
 'use strict';
 const $=(s,r=document)=>r.querySelector(s),all=(s,r=document)=>[...r.querySelectorAll(s)],id=s=>document.getElementById(s);
-const {task,version,comparisons,retests}=JSON.parse($('#registry').textContent), api=window.QAtools, cards=all('article.bug');
+const {task,comparisons,retests}=JSON.parse($('#registry').textContent), api=window.QAtools, cards=all('article.bug');
 const proofs=new Map(retests.map(row=>[row.uid,row.proof]));
-const storage='yg-qa-fold-'+task+'-v'+version;
+const storage='yg-qa-fold-'+task;
 let state={};
 try{state=JSON.parse(localStorage.getItem(storage)||'{}')||{}}catch{}
 function remember(){

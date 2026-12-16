@@ -7,6 +7,7 @@ def read(f):return json.loads(f.read_text('utf8'))
 def invoke(*args,bad=False):
  r=subprocess.run([sys.executable,'qa.py',*args],cwd=tmp,text=True,capture_output=True,encoding='utf8',env={**__import__('os').environ,'PYTHONIOENCODING':'utf8'})
  if (r.returncode!=0)!=bad:raise AssertionError(str(args)+r.stdout+r.stderr)
+ return r.stdout
 def write(d):
  f=tmp/'data.json';f.write_text(json.dumps(d,ensure_ascii=False),encoding='utf8');return str(f)
 
@@ -47,13 +48,26 @@ with tempfile.TemporaryDirectory() as folder:
  sample['checks'][0]['cells']={'pc':sample['checks'][0]['cells']['pc']}
  sample['recap']['scope']='Только ПК'
  sample['issues'][0].pop('environment')
- invoke('build','--task','PC','--file',write(sample))
- pc=tmp/'Отчёты/PC — Учебный ПК/PC-Report-v1.html'
+ invoke('save','--task','PC','--file',write(sample))
+ invoke('save','--task','PC','--file',write(sample))
+ assert not (tmp/'Отчёты').exists() and not (tmp/'regression').exists()
+ assert len(read(tmp/'tasks/PC/results.json')['issues'])==1
+ assert json.loads(invoke('status','--task','PC'))['report'] is None
+ invoke('build','--task','PC','--existing',bad=True)
+ invoke('build','--task','PC','--retest','first',bad=True)
+ invoke('build','--task','PC','--out',str(tmp/'copy'),bad=True)
+ assert not (tmp/'Отчёты').exists() and not (tmp/'copy').exists()
+ invoke('build','--task','PC')
+ pc=tmp/'Отчёты/PC — Учебный ПК/PC-Report.html'
+ assert Path(json.loads(invoke('status','--task','PC'))['report'])==pc
+ assert 'Отчёт v' not in pc.read_text('utf8')
+ invoke('build','--task','PC','--out',str(tmp/'copy'),bad=True)
+ assert not (tmp/'copy').exists()
  assert all(t['platforms']==['pc'] for t in read(tmp/'regression/index.json')['cases'])
  assert read(tmp/'regression/index.json')['cases'][1]['criterionId']=='PC-C-01'
  invoke('init','--task','DEMO','--title','Учебный пример','--branch','sample')
  invoke('build','--task','DEMO','--file',str(P/'examples/content.json'))
- report=tmp/'Отчёты/DEMO — Учебный пример/DEMO-Report-v1.html'
+ report=tmp/'Отчёты/DEMO — Учебный пример/DEMO-Report.html'
  assert 'QA-DEMO-001' in report.read_text('utf8') and '{{task}}' not in report.read_text('utf8')
  # The next tests have their own registry, independent from the example.
  tmp2=tmp/'clean'
@@ -68,7 +82,7 @@ with tempfile.TemporaryDirectory() as folder:
   assert read(tmp/'tasks'/k/'progress.json')['stages']['prepare']['next']=='lint'
   invoke('build','--task',k)
   folder=tmp/'Отчёты'/(k+' — Тестовый пример')
-  assert [f.name for f in folder.iterdir()]==[k+'-Report-v1.html']
+  assert [f.name for f in folder.iterdir()]==[k+'-Report.html']
   c=dict(id='C-1',name='Открыть меню',actions='Нажать кнопку',expected='Есть меню',smoke=True,cells={'pc':dict(status='pass',detail='Открылось')})
   invoke('add','--task',k,'--file',write({'checks':[c]}))
   invoke('add','--task',k,'--file',write({'checks':[c]}),bad=True)
@@ -97,15 +111,15 @@ with tempfile.TemporaryDirectory() as folder:
  assert len(read(tmp/'tasks'/k/'results.json')['retests'])==1
  invoke('record','--task',k,'--bug',b['id'],'--platform','a14','--build','B','--status','Повторяется','--note','Пример с вложением','--proof',str(ev/name))
  assert len(read(tmp/'tasks'/k/'results.json')['retests'])==2
- # A correction replaces v1. A completed retest is the only way to create v2.
- original=folder/(k+'-Report-v1.html')
- assert [f.name for f in folder.iterdir()]==[original.name]
- first=original.read_bytes()
+ # Completed retests and corrections use one stable path, even for old CLI calls.
+ target=folder/(k+'-Report.html')
+ assert list(folder.iterdir())==[target]
+ first=target.read_bytes()
  invoke('build','--task',k,'--version','2',bad=True)
- invoke('build','--task',k,'--retest','second-run')
+ invoke('build','--task',k,'--existing')
  invoke('import-run','--file',write(dict(schema='yg-regression-1',build='build',rows=[dict(id=b['id'],platform='pc',status='fail')])))
- invoke('verify','--task',k,'--version','2')
- target=folder/(k+'-Report-v2.html')
+ invoke('verify','--task',k)
+ assert target.read_bytes()!=first and list(folder.iterdir())==[target]
  prev=target.stat().st_mtime_ns
  invoke('build','--task',k,'--retest','second-run')
  invoke('build','--task',k)
@@ -114,6 +128,16 @@ with tempfile.TemporaryDirectory() as folder:
  for _ in range(2):invoke('build','--task',k,'--file',write({'issues':[b],'questions':[{'text':'Что считается результатом?'}]}))
  state=read(tmp/'tasks'/k/'results.json')
  assert len(state['issues'])==1 and len(state['retests'])==2 and len(state['questions'])==1
+ # Leaving out questions preserves imported data. An explicit list replaces it.
+ from qa import fill
+ old=dict(state,sections={'old':{'full':'<article class="item question"><h3>Вопрос</h3></article>'},
+                          'keep':{'full':'<article class="info"><p>Описание</p></article>'}})
+ fill(old,{'summary':'Правка текста'})
+ assert 'old' in old['sections'] and old['questions']==state['questions']
+ for questions in ([{'text':'Как раскрывается название?'}],[]):
+  replaced=fill(dict(old,sections=old['sections'].copy()),{'questions':questions})
+  assert replaced['questions']==questions and list(replaced['sections'])==['keep']
+  assert replaced['retests']==state['retests']
  invoke('build','--task',k,'--file',write({'recap':{'risks':[['missing','Тест']]}}),bad=True)
  assert read(tmp/'tasks'/k/'results.json')==state
  # Stand-only findings stay visible without entering the verdict or the defect counts.
@@ -177,7 +201,18 @@ with tempfile.TemporaryDirectory() as folder:
  invoke('build','--task',k,'--file',write(dict(checks=[with_proof])))
  if '--browser' in sys.argv:
   # Exercise the reusable UI only with synthetic content from this temporary registry.
-  subprocess.run(['node',str(P/'tests/template.cjs'),str(pc),str(report),str(target),str(pc.parents[2]/'regression/index.html')],check=True)
+  standalone=tmp/'standalone'
+  standalone.mkdir()
+  for module in ('qa.py','history.py','build.py','compact.py','diagnostics.py'):
+   shutil.copyfile(tmp/module,standalone/module)
+  detached=standalone/target.relative_to(tmp)
+  detached.parent.mkdir(parents=True)
+  shutil.copyfile(target,detached)
+  status=json.loads(subprocess.check_output([sys.executable,'-X','utf8','qa.py','status','--task',k],cwd=standalone))
+  assert Path(status['report'])==detached and status['source'] is None
+  subprocess.run([sys.executable,'qa.py','update-bug','--task',k,'--bug',b['id'],'--platform','pc','--build','C','--status','Исправлен','--note','Проверка в HTML'],cwd=standalone,check=True)
+  assert not (standalone/'tasks').exists() and 'Проверка в HTML' in detached.read_text('utf8')
+  subprocess.run(['node',str(P/'tests/template.cjs'),str(pc),str(report),str(target),str(detached),str(pc.parents[2]/'regression/index.html')],check=True)
  assert read(tmp/'tasks'/k/'results.json')['release']=='34'
  saved=target.read_bytes()
  for values in [dict(releaseUrl='javascript:void(0)'),dict(commentUrl=pf+'123?comment=123'),dict(asOf='2026-02-30'),
@@ -197,13 +232,75 @@ with tempfile.TemporaryDirectory() as folder:
   planned=read(tmp/'regression'/('task-'+k+'-'+mode+'.json'))['cases']
   assert b['id'] not in [r['id'] for r in planned] and k+'-C-1' in [r['id'] for r in planned]
  invoke('verify','--task',k)
- assert original.read_bytes()==first and len(list(folder.glob('*.html')))==2
- invoke('build','--task',k,'--file',write({'title':'Уточнённое название'}))
+ assert list(folder.iterdir())==[target]
+ invoke('build','--task',k,'--existing','--file',write({'title':'Уточнённое название','questions':[]}))
  assert 'Уточнённое название' in target.read_text('utf8') and len(list((tmp/'Отчёты').glob(k+' — *')))==1
+ page=html.fromstring(target.read_text('utf8'))
+ assert not page.xpath('//h2[@id="design"]') and 'Что считается результатом?' not in page.text_content()
+ book=json.loads(page.get_element_by_id('registry').text)
+ assert 'version' not in book and len(book['issues'])==3 and len(book['retests'])==2
  invoke('build','--task',k,'--retest','third-run')
- invoke('build','--task',k,'--retest','second-run',bad=True)
- assert original.read_bytes()==first and len(list(folder.glob('*.html')))==3
+ invoke('build','--task',k,'--retest','second-run')
+ assert list(folder.iterdir())==[target] and not (tmp/'tasks'/k/'report-runs.json').exists()
  assert len(read(tmp/'tasks'/k/'results.json')['retests'])==2
  (ev/name).write_bytes(b'broken')
  invoke('build','--task',k,bad=True)
- print('OK: init, add, deduplication, release/quick, assign, compare, media, retest, conflict, run import, report directories, version on retest only, technical findings, cache, validation and content updates')
+ # A saved test, an existing HTML and a known issue are three distinct conditions.
+ key='WEB-4'
+ invoke('init','--task',key,'--title','Учебная задача','--platforms','pc','--no-planfix')
+ draft=read(P/'examples/content.json')
+ draft['checks'][0]['cells']={'pc':draft['checks'][0]['cells']['pc']}
+ draft['issues'][0]['priority']='P3'
+ draft['issues'].append(dict(draft['issues'][0],id='QA-WEB-4-002',anchor='b2',priority='P4'))
+ data=tmp/'tasks'/key/'results.json'
+ invoke('save','--task',key,'--file',write(draft))
+ single=['--task',key,'--bug','QA-WEB-4-001','--platform','pc','--status','Исправлен','--build','A','--note','Результат <новый>']
+ invoke('update-bug',*single,bad=True)
+ assert not read(data)['retests'] and not list((tmp/'Отчёты').glob(key+'*'))
+ invoke('record',*single)
+ assert len(read(data)['retests'])==1 and not list((tmp/'Отчёты').glob(key+'*'))
+ invoke('build','--task',key)
+ # Recreate the old naming scheme with synthetic data, including the legacy registry ID.
+ folder=tmp/'Отчёты'/(key+' — Учебная задача')
+ stable=folder/(key+'-Report.html')
+ mark=b'<script id="registry" type="application/json">{'
+ assert stable.read_bytes().count(mark)==1
+ for n in (2,10):
+  (folder/f'{key}-Report-v{n}.html').write_bytes(stable.read_bytes().replace(mark,mark+f'"version":{n},'.encode()))
+ assert Path(json.loads(invoke('status','--task',key))['report'])==stable
+ stable.unlink()
+ latest=folder/(key+'-Report-v10.html')
+ assert Path(json.loads(invoke('status','--task',key))['report'])==latest
+ invoke('build','--task',key,'--version','2',bad=True)
+ other_files={f:f.read_bytes() for f in folder.iterdir() if f!=latest}
+ before=latest.read_bytes()
+ original_data=read(data)
+ second=['--task',key,'--bug','QA-WEB-4-002','--platform','pc','--status','Повторяется','--build','B','--note','Пункт <два>']
+ invoke('update-bug',*second,'--retest','new-run',bad=True)
+ invoke('update-bug',*second,'--bug','QA-WEB-4-099',bad=True)
+ assert latest.read_bytes()==before and read(data)==original_data
+ invoke('update-bug',*second)
+ updated=latest.read_bytes()
+ assert updated!=before and len(other_files)==1 and len(list(folder.iterdir()))==2
+ assert all(f.read_bytes()==v for f,v in other_files.items())
+ def outside_card(blob):
+  page,registry=blob.split(b'<script id="registry"',1)
+  left,right=page.split(b'data-code="QA-WEB-4-002"')
+  return left,right.split(b'</article>',1)[1],registry.split(b'</script>',1)[1]
+ assert outside_card(updated)==outside_card(before)
+ assert 'Пункт <два>' in html.fromstring(updated.decode('utf8')).get_element_by_id('b2-history').text_content()
+ after=read(data)
+ assert after['retests'][:-1]==original_data['retests'] and after['retests'][-1]['bug']=='QA-WEB-4-002'
+ assert dict(after,retests=original_data['retests'])==original_data
+ invoke('verify','--task',key)
+ invoke('save','--task',key,'--file',write(dict(summary='Закончена проверка')))
+ assert latest.read_bytes()==updated
+ invoke('build','--task',key,'--existing')
+ invoke('build','--task',key,'--retest','third')
+ assert 'Пункт <два>' in html.fromstring(latest.read_text('utf8')).get_element_by_id('b2-history').text_content()
+ assert 'version' not in json.loads(html.fromstring(latest.read_text('utf8')).get_element_by_id('registry').text)
+ invoke('update-bug',*single)
+ invoke('verify','--task',key)
+ assert set(folder.iterdir())=={latest,*other_files} and all(f.read_bytes()==v for f,v in other_files.items())
+ print('OK: save without HTML, record only, update one issue in v10, preserve other cards and older files')
+ print('OK: init, add, deduplication, release/quick, assign, compare, media, retest, conflict, run import, stable report path, technical findings, cache, validation and content updates')

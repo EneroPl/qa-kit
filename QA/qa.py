@@ -21,6 +21,38 @@ def code(s):
  need(isinstance(s,str) and re.fullmatch(r'[\w.-]{1,64}',s) and not s.startswith('.') and '..' not in s,'Некорректный код')
  return s
 def source(k):return TASKS/code(k)/'results.json'
+def report_folder(d):
+ parent=ROOT/'Отчёты'
+ prefix=code(d['task'])+' — '
+ # The task key is stable even if the display title is edited later.
+ existing=[f for f in parent.glob(prefix+'*') if f.is_dir()]
+ need(len(existing)<=1,'Несколько папок отчёта для '+d['task'])
+ if existing:
+  need(existing[0].resolve().parent==parent.resolve(),'Папка отчёта вне каталога Отчёты')
+  return existing[0]
+ title=re.sub(r'[<>:"/\\|?*\x00-\x1f]+',' ',d['title'])
+ title=' '.join(title.split())[:90].strip(' .')
+ return parent/(prefix+(title or 'Проверка'))
+
+def report_path(d,out=None):
+ """Use one permanent path. Keep existing links to the last numbered report."""
+ folder=report_folder(d)
+ name=d['task']+'-Report.html'
+ pattern=re.compile(re.escape(d['task'])+r'-Report-v([1-9]\d*)\.html')
+ def find(directory):
+  path=directory/name
+  if path.exists() or path.is_symlink():return path
+  legacy=((int(m[1]),p) for p in directory.glob('*.html') if (m:=pattern.fullmatch(p.name)))
+  return max(legacy,default=(0,path))[1]
+ path=find(folder)
+ if out and Path(out).resolve()!=folder.resolve():
+  need(not path.exists() and not path.is_symlink(),'Отчёт уже есть в папке задачи. Обновите его без --out.')
+  folder=Path(out)
+  path=find(folder)
+  need(path.is_file(),'Первый отчёт создаётся в папке задачи. Выполните build без --out.')
+ need(not path.is_symlink() and (not path.exists() or path.is_file()) and path.resolve().parent==folder.resolve(),'Недопустимый путь отчёта')
+ return path
+
 def load(k):
  d=read(source(k));need(d['task']==k,'ID задачи отличается от пути')
  check(d);return d
@@ -275,6 +307,14 @@ def fill(d,extra):
   d['evidence'].pop(name,None)
   register_media(d,{name:meta})
  if 'planfix' in extra and extra['planfix']!=d.get('planfix'):d.pop('planfixInfo',None)
+ if 'questions' in extra:
+  need(isinstance(extra['questions'],list),'Передайте список вопросов')
+  # A replacement also supersedes questions imported as legacy HTML sections.
+  from lxml.html import fragment_fromstring
+  sections=d.get('sections',{})
+  for key,section in list(sections.items()):
+   if section.get('full') and 'question' in fragment_fromstring(section['full']).classes:
+    del sections[key]
  for name in fields.intersection(extra):d[name]=extra[name]
  for name in ['checks','issues']:
   items={x['id']:x for x in d[name]}
@@ -293,22 +333,25 @@ def main():
  p=argparse.ArgumentParser(description='Локальные проверки Yourgood.Planner')
  version_file=ROOT/'qa-acceptance'/'VERSION'
  p.add_argument('--kit-version',action='version',version=text(version_file).strip() if version_file.exists() else 'unknown',help='Показать версию комплекта')
- p.add_argument('command',choices='doctor summary status checkpoint init assign add bank plan run cycle build record import-retest import-run diff verify'.split())
+ p.add_argument('command',choices='doctor summary status checkpoint init assign add save bank plan run cycle build record update-bug import-retest import-run diff verify'.split())
  p.add_argument('--task');p.add_argument('--title');p.add_argument('--release');p.add_argument('--quick',action='store_true')
  p.add_argument('--branch',default='Не подтверждена');p.add_argument('--planfix',default='')
  p.add_argument('--platforms',help='pc,mobile,a14,a16, all или auto')
  p.add_argument('--no-planfix',action='store_true',help='Запретить работу с Planfix для задачи')
  p.add_argument('--ports',help='Порты локального стенда для doctor');p.add_argument('--sdk',type=Path)
- p.add_argument('--checkout',default=str(ROOT.parent/'frontend'));p.add_argument('--version',type=int)
- p.add_argument('--retest',metavar='RUN_ID',help='ID завершённого повторного тестирования задачи')
- p.add_argument('--file',type=Path);p.add_argument('--out',type=Path)
+ p.add_argument('--checkout',default=str(ROOT.parent/'frontend'))
+ p.add_argument('--existing',action='store_true',help='Обновить только существующий HTML задачи')
+ # Old build commands may address the current file, but cannot create a numbered copy.
+ p.add_argument('--version',type=int,help=argparse.SUPPRESS)
+ p.add_argument('--retest',metavar='RUN_ID',help=argparse.SUPPRESS)
+ p.add_argument('--file',type=Path);p.add_argument('--out',type=Path,help='Папка ранее созданного отчёта')
  p.add_argument('--bug');p.add_argument('--platform',choices=PLATFORMS);p.add_argument('--build');p.add_argument('--status',choices=STATUSES);p.add_argument('--note',default='');p.add_argument('--proof',type=Path,action='append',default=[])
  p.add_argument('--stage',choices=['prepare','tests','desktop','mobile','report'])
  p.add_argument('--next',dest='next_action',default='')
  a=p.parse_args();cmd=a.command;k=a.task
  if a.no_planfix and a.planfix:raise ValueError('Выберите --no-planfix или --planfix')
- if a.platforms is not None:need(a.platforms.strip() and cmd in ('doctor','init','build','cycle','plan','run'),'Здесь нельзя менять платформы')
- if a.no_planfix or a.planfix:need(cmd in ('doctor','init','build','cycle'),'Здесь нельзя менять режим Planfix')
+ if a.platforms is not None:need(a.platforms.strip() and cmd in ('doctor','init','save','build','cycle','plan','run'),'Здесь нельзя менять платформы')
+ if a.no_planfix or a.planfix:need(cmd in ('doctor','init','save','build','cycle'),'Здесь нельзя менять режим Planfix')
  if cmd in ('summary','doctor'):
   import diagnostics
   if cmd=='summary':
@@ -319,11 +362,20 @@ def main():
    scope=platform_scope(a.platforms) if a.platforms else d.get('platforms')
    result=diagnostics.doctor(a.checkout,scope,a.no_planfix or d.get('noPlanfix'),a.sdk,a.ports)
   print(inline(result));return
- if a.retest is not None:need(cmd in ('build','cycle'),'Параметр --retest доступен при публикации отчёта')
+ if a.retest is not None:
+  code(a.retest)
+  a.existing=True
+ if a.existing:need(cmd in ('build','cycle'),'Обновление всего отчёта доступно через build')
  if a.release:code(a.release)
- if cmd in ('add','import-retest','import-run'):need(a.file,'Нужен --file')
+ if cmd in ('add','save','import-retest','import-run'):need(a.file,'Нужен --file')
+ if cmd in ('save','update-bug'):need(a.version is None and not a.out,'В этом режиме нельзя выбирать версию или путь отчёта')
  if cmd not in ('bank','plan','run','import-run'):need(k,'Укажите --task')
  if cmd in ('status','checkpoint'):
+  if cmd=='status' and not source(k).is_file():
+   path=report_path({'task':k,'title':''})
+   if path.is_file():
+    print(inline(dict(task=k,report=str(path),source=None)))
+    return
   d=load(k)
   track=source(k).parent/'progress.json'
   progress=read(track) if track.is_file() else {'task':k,'stages':{}}
@@ -336,7 +388,8 @@ def main():
   pending=[c['id'] for c in d['checks'] if any(
    c.get('cells',{}).get(key,{}).get('status','unknown') in ('unknown','blocked','partial')
    for key in d['platforms'])]
-  print(inline(dict(progress,branch=d['branch'],frontend=d.get('frontend'),backend=d.get('backend'),
+  path=report_path(d)
+  print(inline(dict(progress,report=str(path) if path.is_file() else None,branch=d['branch'],frontend=d.get('frontend'),backend=d.get('backend'),
         platforms=list(d['platforms']),mode=d.get('platformMode','explicit'),noPlanfix=d.get('noPlanfix',False),
         checks=len(d['checks']),issues=len(d['issues']),retests=len(d['retests']),pending=len(pending),firstPending=pending[:10])))
   return
@@ -349,8 +402,9 @@ def main():
   set_scope(d,a.platforms or 'auto')
   write_source(d)
   (source(k).parent/'evidence').mkdir(exist_ok=True)
- elif cmd in ('add','assign','import-retest','record'):
-  d=load(k)
+  return
+ elif cmd in ('add','assign','import-retest','record','update-bug'):
+  d=None if cmd=='update-bug' and not source(k).exists() else load(k)
   if cmd=='assign':
    need(a.release,'Укажите релиз или «none»');d['release']=None if a.release=='none' else a.release
   elif cmd=='add':
@@ -364,7 +418,7 @@ def main():
    for field in ['checks','issues','tests','comparisons']:d[field].extend(extra.get(field,[]))
   else:
    import history
-   if cmd=='record':
+   if cmd in ('record','update-bug'):
     import uuid,base64
     need(a.bug and a.platform and a.build and a.status and a.note and a.note.strip(),'Укажите --bug, --platform, --build, --status и --note')
     attachments=[]
@@ -374,9 +428,14 @@ def main():
      need(typ and path.stat().st_size<=32*1024*1024,'Проверьте формат файла и размер до 32 МБ')
      attachments.append(dict(name=path.name,src='data:'+typ+';base64,'+base64.b64encode(path.read_bytes()).decode('ascii')))
     item=dict(uid=str(uuid.uuid4()),bug=a.bug,platform=a.platform,status=a.status,build=a.build,note=a.note,time=stamp(),proof=attachments)
+    if cmd=='update-bug':
+     import build
+     build.update_bug(k,d,item)
+     return
     history.merge(d,dict(task=k,schema='yg-retest-1',entries=[item]))
    else:history.merge(d,read(a.file))
   write_source(d)
+  if cmd=='record':return
  elif cmd=='import-run':
   payload=read(a.file)
   need(payload.get('schema')=='yg-regression-1','Неизвестный формат прогона')
@@ -384,7 +443,7 @@ def main():
   need(payload['rows'] and payload['build'].strip(),'Нет результатов или сборки')
   need(all((c['id'],c['platform']) in valid and c['platform'] in PLATFORMS and c['status'] in ('pass','fail','blocked','skip') for c in payload['rows']),'Проверьте сценарии и статусы')
   save(BANK/'runs'/('manual-'+hashlib.sha256(a.file.read_bytes()).hexdigest()[:16]+'.json'),payload)
- elif cmd in ('cycle','build','diff','verify'):
+ elif cmd in ('cycle','build','save','diff','verify'):
   import build
   d=load(k)
   if cmd=='diff':print(json.dumps(build.diff(d),ensure_ascii=False,indent=2))
@@ -403,7 +462,11 @@ def main():
     extra['planfix']=a.planfix
    if extra:fill(d,extra)
    else:check(d)
-   build.publish_current(report_data(d),a.version,a.out,a.retest)
+   if cmd=='save':
+    write_source(d)
+    print('Сохранено без отчёта',source(k))
+    return
+   build.publish(report_data(d),a.version,a.out,a.existing)
    if a.file or a.platforms or a.no_planfix or a.planfix:write_source(d)
    package(registry())
   return

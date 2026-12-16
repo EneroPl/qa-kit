@@ -1,5 +1,5 @@
 from qa import *
-import base64
+import base64,tempfile
 from lxml import html as H,etree as E
 from copy import deepcopy
 from hashlib import sha256
@@ -108,52 +108,70 @@ def issue(d,r):
   panel.xpath('.//dt[.="Проверено"]/following-sibling::dd')[0].text=v['reproduced']
  return b
 
-def report_folder(d):
- parent=ROOT/'Отчёты'
- prefix=code(d['task'])+' — '
- # The task key is stable even if the display title is edited later.
- existing=[f for f in parent.glob(prefix+'*') if f.is_dir()]
- need(len(existing)<=1,'Несколько папок отчёта для '+d['task'])
- if existing:
-  need(existing[0].resolve().parent==parent.resolve(),'Папка отчёта вне каталога Отчёты')
-  return existing[0]
- title=re.sub(r'[<>:"/\\|?*\x00-\x1f]+',' ',d['title'])
- title=' '.join(title.split())[:90].strip(' .')
- return parent/(prefix+(title or 'Проверка'))
+def checked_target(d,requested=None,out=None,required=True):
+ path=report_path(d,out)
+ need(not required or path.is_file(),'HTML для задачи не найден')
+ if requested is not None:
+  need(path.is_file() and path.name==f"{d['task']}-Report-v{requested}.html",'Доступно только обновление текущего отчёта без выбора версии')
+ return path
 
-def target(d,ver,out):
- return Path(out) if out else report_folder(d)
-
-def current_version(d,out=None):
- pattern=re.compile(re.escape(d['task'])+r'-Report-v([1-9]\d*)\.html')
- folder=report_folder(d)
- versions=[int(m[1]) for f in folder.glob('*.html') if f.is_file() and (m:=pattern.fullmatch(f.name))]
- if not versions and out:
-  versions=[int(m[1]) for f in Path(out).glob('*.html') if f.is_file() and (m:=pattern.fullmatch(f.name))]
- return max(versions,default=0)
-
-def publish_current(d,requested=None,out=None,retest=None):
- """A completed task retest has one stable ID, even after multiple edits."""
- active=current_version(d,out)
- ver=active or 1
- if retest is not None:
-  need(active and not out,'Для ретеста нужен предыдущий отчёт в папке задачи')
-  code(retest)
-  state=source(d['task']).parent/'report-runs.json'
-  runs=read(state) if state.exists() else {}
-  if retest in runs:
-   need(runs[retest]==active,'Нельзя перезаписать прошлый ретест')
-  else:
-   ver=active+1
- need(requested is None or requested==ver,'Сборка обновляет текущий отчёт. Для завершённого повторного тестирования укажите --retest и ID прогона.')
- result=publish(d,ver,out)
- if retest is not None and retest not in runs:
-  runs[retest]=ver
-  save(state,runs)
- return result
-
-def report_name(d,ver):
- return f"{d['task']}-Report-v{ver}.html"
+def update_bug(task,d,item):
+ """Modify the latest HTML in place. Never build another version or render unrelated cards."""
+ import history
+ from compact import refresh_retest
+ meta=d or {'task':code(task),'title':''}
+ path=checked_target(meta)
+ original=path.read_bytes()
+ start=b'<script id="registry" type="application/json">'
+ need(original.count(start)==1,'В отчёте нет однозначного реестра QA')
+ body,_,rest=original.partition(start)
+ raw,close,tail=rest.partition(b'</script>')
+ book=json.loads(raw)
+ need(close and book['task']==task,'Проверьте задачу в HTML')
+ if 'version' in book and path.name!=task+'-Report.html':
+  need(path.name==f"{task}-Report-v{book['version']}.html",'Имя старого отчёта не совпадает с реестром')
+ bug=code(item['bug'])
+ issues=[x for x in book['issues'] if x['id']==bug]
+ cases_by_id=[x for x in book['cases'] if x['id']==bug]
+ need(len(issues)==len(cases_by_id)==1,'Баг не найден однозначно в последнем HTML')
+ issue=dict(issues[0],variants=cases_by_id[0]['variants'])
+ history.validate(book,item)
+ if d is not None:
+  registered=next((x for x in d['issues'] if x['id']==bug),None)
+  need(registered and registered['anchor']==issue['anchor'],'Карточка HTML не совпадает с записью задачи')
+  issue['observations']=registered.get('observations',{})
+  if d.get('initialDate'):book.setdefault('initialDate',d['initialDate'])
+  history.merge(d,dict(schema='yg-retest-1',task=task,entries=[item]))
+  check(d)
+ book['retests'].append(item)
+ book['retests'].sort(key=lambda entry:entry['time'])
+ # Keep all other HTML, including manual edits and embedded media, byte for byte.
+ opening=rb'<article\b[^>]*\sdata-code="'+re.escape(bug.encode())+rb'"[^>]*>'
+ matches=list(re.finditer(opening,body))
+ need(len(matches)==1,'Не удалось однозначно найти карточку в HTML')
+ left=matches[0].start()
+ right=body.find(b'</article>',matches[0].end())
+ need(right!=-1 and b'<article' not in body[matches[0].end():right],'Повреждена разметка карточки')
+ right+=len(b'</article>')
+ card=H.fromstring(body[left:right],parser=H.HTMLParser(encoding='utf8',huge_tree=True))
+ need(card.get('id')==issue['anchor'] and 'bug' in card.classes,'Проверьте ID карточки')
+ try:refresh_retest(card,book,issue)
+ except IndexError as exc:raise ValueError('Несовместимый шаблон карточки') from exc
+ blob=body[:left]+html(card).encode('utf8')+body[right:]+start+inline(book).encode('utf8')+close+tail
+ # Stage the replacement in the same directory. Roll back the HTML if saving the source fails.
+ with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+  pending=Path(tmp)/'updated'
+  pending.write_bytes(blob)
+  need(report_path(meta)==path and path.read_bytes()==original,'За время проверки отчёт изменился')
+  os.replace(pending,path)
+  try:
+   if d is not None:write_source(d)
+  except Exception:
+   pending.write_bytes(original)
+   os.replace(pending,path)
+   raise
+ if d is not None:cache_file(d,path).unlink(missing_ok=True)
+ print(str(path)+'#'+issue['anchor'])
 
 def result_for(d,current=None):
  if current is None:
@@ -169,13 +187,13 @@ def result_for(d,current=None):
 def digest(path):
  with path.open('rb') as inp:return hashlib.file_digest(inp,'sha256').hexdigest() if hasattr(hashlib,'file_digest') else sha256(inp.read()).hexdigest()
 
-def fingerprint(d,ver,run):
+def fingerprint(d,run):
  # Content hashes also catch changes made outside the registry.
  files=[ROOT/f for f in ('qa.py','build.py','compact.py','history.py')]
  files.extend(T/f for f in ('full.html','bug.html','report-tools.html','theme.css','v11.css','player.js','actions.js','v11.js','imported.js','imported.css'))
  for name,meta in d['evidence'].items():
   need(digest(file(d,name))==meta['sha256'],'Изменено вложение '+name)
- return sha256(inline([ver,d,run,[digest(path) for path in files]]).encode()).hexdigest()
+ return sha256(inline([d,run,[digest(path) for path in files]]).encode()).hexdigest()
 
 def inspect_report(d,blob):
  doc=H.fromstring(blob,parser=H.HTMLParser(encoding='utf8',huge_tree=True))
@@ -213,45 +231,43 @@ def inspect_report(d,blob):
  need(not re.search(rb'@@(content|index|asset/|player|theme|actions)@?',blob),'Шаблон не заполнен')
  return len(doc.xpath('//figure//a[@download]'))
 
-def cache_file(d,ver,fn):
+def cache_file(d,fn):
  suffix=sha256(str(fn.resolve()).casefold().encode()).hexdigest()[:12]
- return source(d['task']).parent/f'.report-v{ver}-{suffix}.json'
+ return source(d['task']).parent/f'.report-{suffix}.json'
 
-def publish(d,ver,out,current=None):
+def publish(d,requested=None,out=None,existing=False):
  """One HTML artifact. Browser tests belong to template maintenance only."""
  from compact import page_compact
- need(ver>0,'Некорректная версия')
- fn=target(d,ver,out)/report_name(d,ver)
- run=result_for(d,current)
- key=fingerprint(d,ver,run)
- cache=cache_file(d,ver,fn)
+ fn=checked_target(d,requested,out,required=existing)
+ previous=digest(fn) if fn.is_file() else None
+ run=result_for(d)
+ key=fingerprint(d,run)
+ cache=cache_file(d,fn)
  if fn.is_file() and cache.is_file():
   try:old=read(cache)
   except (ValueError,OSError):old={}
-  if old.get('key')==key and old.get('html')==digest(fn):
+  if old.get('key')==key and old.get('html')==previous:
    print('Без изменений',fn);return fn
- result=page_compact(d,ver,diff(d),run)
+ result=page_compact(d,diff(d),run)
  blob=result.encode('utf8')
  count=inspect_report(d,blob)
  # Do not replace a good report until every structural check passes.
  fn.parent.mkdir(parents=True,exist_ok=True)
- tmp=fn.with_suffix('.html.tmp')
- try:
-  tmp.write_bytes(blob);os.replace(tmp,fn)
- finally:
-  if tmp.is_file():tmp.unlink()
+ with tempfile.TemporaryDirectory(dir=fn.parent) as staging:
+  tmp=Path(staging)/'updated'
+  tmp.write_bytes(blob)
+  need(report_path(d,out)==fn and (digest(fn) if fn.is_file() else None)==previous,'За время сборки отчёт изменился')
+  os.replace(tmp,fn)
  save(cache,dict(key=key,html=sha256(blob).hexdigest()))
  print(fn,len(blob),'bytes ·',count,'files')
  return fn
 
-def verify(d,ver,out):
- if ver is None:ver=current_version(d,out)
- need(ver>0,'Нет опубликованного отчёта')
- fn=target(d,ver,out)/report_name(d,ver)
+def verify(d,requested,out):
+ fn=checked_target(d,requested,out)
  blob=fn.read_bytes()
  count=inspect_report(d,blob)
- checkfile=cache_file(d,ver,fn)
+ checkfile=cache_file(d,fn)
  if checkfile.exists():
   meta=read(checkfile)
-  need(meta['key']==fingerprint(d,ver,result_for(d)) and meta['html']==sha256(blob).hexdigest(),'Сборка устарела. Выполните build.')
+  need(meta['key']==fingerprint(d,result_for(d)) and meta['html']==sha256(blob).hexdigest(),'Сборка устарела. Выполните build.')
  print('Проверено',fn,count,'files')

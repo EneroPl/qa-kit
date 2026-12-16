@@ -25,7 +25,7 @@ jobs:
             python: '3.10'
           - os: windows-latest
             python: '3.12'
-          - os: macos-latest
+          - os: macos-26-intel
             python: '3.12'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15

@@ -59,7 +59,8 @@ with tempfile.TemporaryDirectory() as folder:
  assert not (tmp/'Отчёты').exists() and not (tmp/'copy').exists()
  invoke('build','--task','PC')
  pc=tmp/'Отчёты/PC — Учебный ПК/PC-Report.html'
- assert Path(json.loads(invoke('status','--task','PC'))['report'])==pc
+ # Windows may use a short TEMP path while the CLI resolves its long name.
+ assert pc.samefile(json.loads(invoke('status','--task','PC'))['report'])
  assert 'Отчёт v' not in pc.read_text('utf8')
  invoke('build','--task','PC','--out',str(tmp/'copy'),bad=True)
  assert not (tmp/'copy').exists()
@@ -209,7 +210,7 @@ with tempfile.TemporaryDirectory() as folder:
   detached.parent.mkdir(parents=True)
   shutil.copyfile(target,detached)
   status=json.loads(subprocess.check_output([sys.executable,'-X','utf8','qa.py','status','--task',k],cwd=standalone))
-  assert Path(status['report'])==detached and status['source'] is None
+  assert detached.samefile(status['report']) and status['source'] is None
   subprocess.run([sys.executable,'qa.py','update-bug','--task',k,'--bug',b['id'],'--platform','pc','--build','C','--status','Исправлен','--note','Проверка в HTML'],cwd=standalone,check=True)
   assert not (standalone/'tasks').exists() and 'Проверка в HTML' in detached.read_text('utf8')
   subprocess.run(['node',str(P/'tests/template.cjs'),str(pc),str(report),str(target),str(detached),str(pc.parents[2]/'regression/index.html')],check=True)
@@ -267,10 +268,10 @@ with tempfile.TemporaryDirectory() as folder:
  assert stable.read_bytes().count(mark)==1
  for n in (2,10):
   (folder/f'{key}-Report-v{n}.html').write_bytes(stable.read_bytes().replace(mark,mark+f'"version":{n},'.encode()))
- assert Path(json.loads(invoke('status','--task',key))['report'])==stable
+ assert stable.samefile(json.loads(invoke('status','--task',key))['report'])
  stable.unlink()
  latest=folder/(key+'-Report-v10.html')
- assert Path(json.loads(invoke('status','--task',key))['report'])==latest
+ assert latest.samefile(json.loads(invoke('status','--task',key))['report'])
  invoke('build','--task',key,'--version','2',bad=True)
  other_files={f:f.read_bytes() for f in folder.iterdir() if f!=latest}
  before=latest.read_bytes()

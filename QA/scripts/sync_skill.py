@@ -1,20 +1,17 @@
 """Bundle the readable handbook and update only managed Codex skill files."""
 from pathlib import Path
 import argparse
-import hashlib
 import json
 import os
 import re
+
+from kit import digest, version
 
 QA = Path(__file__).resolve().parent.parent
 SKILL = QA / 'qa-acceptance'
 ENTRY = 'SKILL.md'
 OLD = 'df98b78190783478303d78dbb80ffbfd99f437c87118353f5acdeccd25e36fde'
 MARK = '<!-- Generated from QA/qa-acceptance. Edit the modules. -->'
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def linked(path):
@@ -29,9 +26,11 @@ def sources():
     refs = list(dict.fromkeys(re.findall(r'\]\((references/[a-z0-9-]+\.md)\)', main)))
     if not refs or set(refs) != {p.relative_to(SKILL).as_posix() for p in (SKILL/'references').glob('*.md')}:
         raise ValueError('Проверьте ссылки на разделы навыка')
-    if any(linked(p) for p in (SKILL, SKILL/'references', SKILL/ENTRY, *(SKILL/r for r in refs))):
+    if any(linked(p) for p in (SKILL, SKILL/'references', SKILL/ENTRY, SKILL/'VERSION', *(SKILL/r for r in refs))):
         raise ValueError('Недопустимая ссылка в источниках навыка')
-    return {rel: (SKILL / rel).read_bytes() for rel in [ENTRY, *refs]}
+    modules = {rel: (SKILL / rel).read_bytes() for rel in [ENTRY, 'VERSION', *refs]}
+    version(modules['VERSION'].decode('ascii').strip())
+    return modules
 
 
 def handbook(files):
@@ -39,7 +38,7 @@ def handbook(files):
     body = re.sub(r'\[([^\]]+)\]\(references/[a-z0-9-]+\.md\)', r'«\1»', body)
     parts = [body.rstrip(), MARK]
     for rel, data in files.items():
-        if rel != ENTRY:
+        if rel.startswith('references/'):
             parts.append(re.sub(r'^# ', '## ', data.decode('utf8').strip()))
     return ('\n\n'.join(parts) + '\n').encode('utf8')
 
@@ -84,15 +83,16 @@ def main():
     local = QA / 'QA-шаблон.md'
     original = QA.parent / local.name
     for path in [local, original]:
-        if path == original and not path.exists():
-            continue
         if path.exists() and digest(path.read_bytes()) != OLD and MARK.encode() not in path.read_bytes():
             raise ValueError(f'Сторонняя инструкция — {path}')
         put(path, body)
     if args.install:
         install(files)
-    print('Разделов', len(files) - 1, '·', local)
+    print('Разделов', len(files) - 2, '·', local)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from None

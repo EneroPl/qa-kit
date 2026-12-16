@@ -1,0 +1,101 @@
+name: QA Kit
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: '3.10'
+          - os: windows-latest
+            python: '3.12'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: QA
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install test dependencies
+        run: |
+          python -m pip install -r requirements.txt
+          npm install --prefix "$RUNNER_TEMP/browser" --no-save --ignore-scripts --no-audit --no-fund playwright@1.66.0
+      - name: Check generated handbooks and test release management
+        run: |
+          python scripts/sync_skill.py
+          git diff --exit-code -- ..
+          python tests/kit.py
+      - name: Test client selection and tracker restrictions
+        run: python tests/scope.py
+      - name: Test CLI and synthetic reports in Chrome
+        env:
+          QA_PLAYWRIGHT: ${{ runner.temp }}/browser/node_modules/playwright
+        run: python tests/cli.py --browser
+      - name: Build and verify the distribution
+        if: runner.os == 'Linux'
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python scripts/package_kit.py --tag "$GITHUB_REF_NAME"
+          else
+            python scripts/package_kit.py
+          fi
+          sha256sum -c QA-kit.zip.sha256
+          python ../scripts/check_release.py
+      - name: Save tested files
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qa-kit
+          path: |
+            QA/QA-kit.zip
+            QA/QA-kit.zip.sha256
+            QA/scripts/kit.py
+            QA/release-notes.md
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: qa-kit
+      - name: Publish the tested archive and installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c QA-kit.zip.sha256
+          gh release create "$GITHUB_REF_NAME" QA-kit.zip QA-kit.zip.sha256 scripts/kit.py \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "QA Kit $GITHUB_REF_NAME" \
+            --notes-file release-notes.md

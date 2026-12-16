@@ -291,6 +291,8 @@ def fill(d,extra):
 
 def main():
  p=argparse.ArgumentParser(description='Локальные проверки Yourgood.Planner')
+ version_file=ROOT/'qa-acceptance'/'VERSION'
+ p.add_argument('--kit-version',action='version',version=text(version_file).strip() if version_file.exists() else 'unknown',help='Показать версию комплекта')
  p.add_argument('command',choices='doctor summary status checkpoint init assign add bank plan run cycle build record import-retest import-run diff verify'.split())
  p.add_argument('--task');p.add_argument('--title');p.add_argument('--release');p.add_argument('--quick',action='store_true')
  p.add_argument('--branch',default='Не подтверждена');p.add_argument('--planfix',default='')

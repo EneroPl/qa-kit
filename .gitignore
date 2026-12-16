@@ -14,6 +14,7 @@ evidence/
 *.qa-tmp
 *.zip
 *.zip.sha256
+/QA/release-notes.md
 .env
 .env.*
 *.pem

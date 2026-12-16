@@ -149,4 +149,6 @@ def main(folder):
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
-        main(Path(tmp))
+        # macOS may put the disposable workspace under /var, a link to /private/var.
+        # Resolve only our fixture. Keep the installer's symlink checks intact.
+        main(Path(tmp).resolve(strict=True))

@@ -255,7 +255,8 @@ with patch.object(diagnostics.shutil,'which',return_value='git'), \
 
 
 for platform,expected in [('darwin','macOS'),('win32','Windows'),('linux','Linux'),('other','unknown')]:
-    with patch.object(sys,'platform',platform):
+    # Keep shutil.which on the real host while simulating diagnostics' OS detection.
+    with patch.object(diagnostics,'sys',SimpleNamespace(platform=platform,version=sys.version)):
         assert diagnostics.doctor(None,None)['hostOS']==expected
         if platform=='darwin':
             args=SimpleNamespace(host='local',platforms='a14',ios='none')

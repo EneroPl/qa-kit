@@ -3,14 +3,18 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
-PLATFORMS = {'pc':'ПК','mobile':'Мобильный веб','a14':'Android 14','a16':'Android 16'}
+CLIENTS = {'pc':'ПК','mobile':'Мобильный веб','a14':'Android 14','a16':'Android 16'}
+PLATFORMS = {**CLIENTS,'backend':'Бэкенд'}
 STATUSES = ['Исправлен','Повторяется','Частично исправлен','Повторно открыт','Не проверен','Заблокирован']
+ANDROID = {'a14','a16'}
 
 
 class Problem(ValueError):
@@ -29,9 +33,49 @@ def inline(value):
 def platform_scope(value):
     if not value or value=='auto':
         return None
-    keys = list(PLATFORMS) if value=='all' else value.split(',')
+    keys = list(CLIENTS) if value=='all' else value.split(',')
     need(len(keys)==len(set(keys)) and set(keys)<=PLATFORMS.keys(),'Проверьте список платформ')
     return keys
+
+
+def handoff_file(text,task):
+    """Deliver one standalone task. Never overwrite a prior file or write a draft."""
+    raw=text.encode('utf8')
+    label='iOS-Check'+('-'+str(task) if task is not None else '')
+    for name in (label,label+'-'+hashlib.sha256(raw).hexdigest()[:12]):
+        path=ROOT/(name+'.md')
+        if path.is_symlink():
+            continue
+        try:
+            dest=open(path,'xb',opener=lambda p,f:os.open(p,f,0o600))
+        except FileExistsError:
+            if not path.is_file() or path.stat().st_size!=len(raw) or path.read_bytes()!=raw:
+                continue
+        else:
+            try:
+                with dest:
+                    dest.write(raw)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+        return str(path)
+    raise Problem('Не удалось выдать задание на iOS без перезаписи чужого файла.')
+
+
+def ios_handoff(args):
+    import diagnostics
+    import mdreport
+    platforms=platform_scope(args.platforms)
+    need(platforms,'Укажите фактический охват проверки.')
+    mac=args.host=='macos' or (args.host=='local' and diagnostics.host_os()=='macOS')
+    if mac or args.ios=='complete' or not ANDROID.intersection(platforms):
+        return {'needed':False}
+    payload=json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
+    warning=('На iOS проверена только часть сценариев.' if args.ios=='partial' else
+             'Тестирование прошло без проверки приложения на iOS.')
+    text,count=mdreport.ios_assignment(payload,platforms,partial=args.ios=='partial')
+    path=handoff_file(text,payload.get('task'))
+    return dict(needed=True,warning=warning,count=count,path=path)
 
 
 def main(args=None):
@@ -51,9 +95,17 @@ def main(args=None):
     doctor.add_argument('--backend-checkout',type=Path)
     doctor.add_argument('--expected-branch')
     doctor.add_argument('--expected-sha')
+    doctor.add_argument('--expected-backend-branch')
+    doctor.add_argument('--expected-backend-sha')
     coverage=commands.add_parser('coverage',help='Сверить план с фактами из stdin без отчёта')
     coverage.add_argument('--platforms',default='auto')
-    summary = commands.add_parser('summary',help='Краткая диагностика лога или Vitest JSON')
+    handoff=commands.add_parser('ios-handoff',help='Выдать задание по багам Android для проверки на iOS')
+    handoff.add_argument('--platforms',required=True)
+    handoff.add_argument('--host',choices=['local','macos','other','unknown'],default='local',
+                         help='ОС пользователя. Для локальной сессии определяется автоматически')
+    handoff.add_argument('--ios',choices=['none','partial','complete'],default='none',
+                         help='Фактический охват в приложении iOS')
+    summary = commands.add_parser('summary',help='Краткая диагностика лога или JSON от Vitest и Jest')
     source=summary.add_mutually_exclusive_group(required=True)
     source.add_argument('--file',type=Path)
     source.add_argument('--stdin',action='store_true')
@@ -61,7 +113,9 @@ def main(args=None):
     summary.add_argument('--expected-tests',type=int)
     a = parser.parse_args(args)
     import diagnostics
-    if a.command=='coverage':
+    if a.command=='ios-handoff':
+        print(inline(ios_handoff(a)))
+    elif a.command=='coverage':
         import mdreport
         data=json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
         print(inline(mdreport.coverage(data.get('facts',data),platform_scope(a.platforms))))
@@ -70,14 +124,18 @@ def main(args=None):
     else:
         result=diagnostics.doctor(a.checkout,platform_scope(a.platforms),sdk=a.sdk,ports=a.ports,
                                   backend=a.backend_checkout)
-        front=result.get('frontend',{})
         print(inline(result))
-        if a.expected_branch:
-            need(front.get('branch')==a.expected_branch,'Не подтверждена целевая ветка фронтенда')
-        if a.expected_sha:
-            need(re.fullmatch('[a-fA-F0-9]{7,64}',a.expected_sha)
-                 and front.get('sha','').lower().startswith(a.expected_sha.lower()),
-                 'Не подтверждена целевая ревизия фронтенда')
+        for key,label,branch,sha in (
+            ('frontend','фронтенда',a.expected_branch,a.expected_sha),
+            ('backend','бэкенда',a.expected_backend_branch,a.expected_backend_sha),
+        ):
+            state=result.get(key,{})
+            if branch:
+                need(state.get('branch')==branch,'Не подтверждена целевая ветка '+label)
+            if sha:
+                need(re.fullmatch('[a-fA-F0-9]{7,64}',sha)
+                     and state.get('sha','').lower().startswith(sha.lower()),
+                     'Не подтверждена целевая ревизия '+label)
 
 
 if __name__=='__main__':

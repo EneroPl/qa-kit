@@ -71,9 +71,13 @@ def local_ports(raw):
     return result
 
 
+def host_os():
+    return {'darwin':'macOS','win32':'Windows','linux':'Linux'}.get(sys.platform,'unknown')
+
+
 def doctor(checkout, platforms, *, sdk=None, ports=None, backend=None):
     tools = {name: bool(shutil.which(name)) for name in ['git', 'node']}
-    result = {'python': sys.version.split()[0], 'tools': tools,
+    result = {'python': sys.version.split()[0], 'tools': tools, 'hostOS':host_os(),
               'platforms': list(platforms) if platforms else 'auto',
               'planfix': 'отключён'}
     if checkout is not None:
@@ -119,7 +123,7 @@ def summary(path=None, *, exit_code=None, expected=None):
 
 def test_summary(doc, *, exit_code=None,expected=None):
     if not isinstance(doc, dict) or 'testResults' not in doc:
-        raise ValueError('Для JSON нужна сводка Vitest с testResults')
+        raise ValueError('Для JSON нужна сводка Vitest или Jest с testResults')
     failures = []
     confirmed=executed=0
     incomplete=False

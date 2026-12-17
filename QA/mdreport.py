@@ -226,6 +226,93 @@ def one(value):
     return ' '.join(str(value).split())
 
 
+def handoff_text(value):
+    """Keep markup, internal tool names and sensitive metadata out of the assignment."""
+    need(isinstance(value,str) and value.strip(),'Заполните текст и шаги задания на iOS.')
+    text=one(value)
+    need(not re.search(r'(?i)qa[\s_-]*(?:kit|hub|acceptance)|\bqa\.(?:py|cmd)\b|codex|planfix|'
+                       r'base64,|[a-z]+://|www\.|[a-z]:[\\/]|/(?:home|Users)/|'
+                       r'\bbearer\s+|\b(?:authorization|cookie|password|token|пароль)\s*[:=]|'
+                       r'\S+@\S+\.\S+|[\x00-\x1f]',text),
+         'Уберите внутренние инструкции, ссылки, контакты и данные доступа из задания на iOS.')
+    return re.sub(r'([\\*\x60_\[\]<>|~])',r'\\\1',text)
+
+
+def ios_assignment(data,platforms,*,partial=False):
+    """Render an independent assignment from this run only, without the report or media."""
+    need(isinstance(data,dict) and isinstance(data.get('bugs'),list),'Передайте список bugs для iOS.')
+    task=data.get('task')
+    need(task is None or re.fullmatch(TASK,str(task)),'Проверьте номер задачи для iOS.')
+    title=handoff_text(data.get('title'))
+    prefix=f'№{task} · ' if task is not None else ''
+    lines=['# Проверка на iOS', '', f'**{prefix}{title}**','']
+    for key,label in [('environment','Условия проверки'),('limitations','Ограничения прогона')]:
+        if data.get(key):
+            lines.extend([f'**{label}** — {handoff_text(data[key])}',''])
+    groups={}
+    seen={}
+    for bug in data['bugs']:
+        p=bug.get('platform')
+        need(p in qa.PLATFORMS,'Проверьте платформу наблюдения.')
+        if p not in qa.ANDROID or p not in platforms or bug.get('technical') is True:
+            continue
+        status=bug.get('status')
+        need(status in STATES or status in qa.STATUSES,'Проверьте статус наблюдения Android.')
+        if status not in ('fail','Повторяется','Повторно открыт','Частично исправлен'):
+            continue
+        if bug.get('iosChecked') is True:
+            need(partial,'Результат iOS указан для прогона без iOS. Сверьте охват.')
+            continue
+        key=bug.get('id')
+        need(isinstance(key,str) and re.fullmatch(KEY,key),'Нужен ID проверяемого бага.')
+        name=handoff_text(bug.get('title'))
+        steps=bug.get('steps')
+        need(isinstance(steps,list) and steps,'Для каждого бага нужны шаги проверки на iOS.')
+        variant=[]
+        for field_name,label in [('build','Сборка Android'),('precondition','Перед началом')]:
+            if bug.get(field_name):
+                variant.extend([f'**{label}** — {handoff_text(bug[field_name])}',''])
+        variant.extend(f'{i}. {handoff_text(step)}' for i,step in enumerate(steps,1))
+        variant.extend(['', '**Ожидается** — '+handoff_text(bug.get('expected')), '',
+                        '**На Android** — '+handoff_text(bug.get('actual')), ''])
+        if bug.get('reproduced'):
+            variant.extend(['**Частота на Android** — '+handoff_text(bug['reproduced']),''])
+        body='\n'.join(variant)
+        old_name,variants=groups.setdefault(key,(name,{}))
+        need(old_name==name and seen.setdefault((key,p),body)==body,
+             'У одного ID разные наблюдения. Сверьте название и результаты по платформам.')
+        variants.setdefault(body,set()).add(p)
+
+    if not groups:
+        lines.extend(['Подтверждённых ошибок Android, ожидающих проверки на iOS, нет. '
+                      'Это не подтверждает работу приложения на iOS.',''])
+        return '\n'.join(lines),0
+    lines.extend(['Проверьте, повторяются ли в приложении iOS ошибки, обнаруженные на Android.','',
+                  '## Как проверять','',
+                  '- Сверьте сборку приложения и подключение к серверу нужного окружения.',
+                  '- Используйте приложение на iPhone или в симуляторе iOS. '
+                  'Проверки в мобильном браузере недостаточно.',
+                  '- Выберите штатный масштаб экрана, размер текста 100% и ширину области приложения '
+                  'от 360 CSS px. Задайте ориентацию до начала сценария.',
+                  '- Повторите исходные условия на тестовых данных. При вводе используйте системную клавиатуру. '
+                  'Проверьте конечное состояние обычными действиями.',
+                  '- Если нужное состояние получить не удалось, укажите причину. '
+                  'Если ошибка проявляется не всегда, укажите число проявлений и попыток.',''])
+    for key,(name,variants) in groups.items():
+        lines.extend([f'## {handoff_text(key)} · {name}',''])
+        for body,clients in variants.items():
+            lines.extend(['**Где замечено** — '+', '.join(qa.PLATFORMS[p] for p in sorted(clients)),'',body])
+    lines.extend(['## Что вернуть','',
+                  'Укажите модель устройства или симулятора, версию iOS, сборку приложения и окружение. '
+                  'Для каждого пункта выберите один статус — «Повторяется», «Не повторяется», '
+                  '«Заблокировано» или «Не проверено».','',
+                  '| ID | Статус на iOS | Что произошло или что помешало | Проявлений / попыток |',
+                  '| --- | --- | --- | --- |'])
+    lines.extend(f'| {handoff_text(key)} | | | |' for key in groups)
+    lines.append('')
+    return '\n'.join(lines),len(groups)
+
+
 def field(key, value):
     if value is None or not str(value).strip():
         return []
@@ -267,6 +354,9 @@ def has_text(value):
     return isinstance(value,str) and bool(value.strip())
 
 
+SERVER_METHODS={'api':'API','integration':'Интеграционный тест','service':'Сервис','job':'Фоновая задача'}
+
+
 def coverage(facts,platforms=None):
     """Compare an independently chosen scope with this run. No Markdown or I/O."""
     def index(rows):
@@ -287,10 +377,8 @@ def coverage(facts,platforms=None):
     counts={'required':0,'passed':0,'failed':0,'na':0}
     if not plan:
         gaps.append('нет предварительного плана')
-    for label in ('frontend','backend'):
-        if not has_text(facts.get(label)):
-            gaps.append(label)
     rows={}
+    server_seen=flow_seen=False
     for key,item in plan.items():
         clients=item.get('platforms',selected)
         need(isinstance(clients,list) and clients and len(set(clients))==len(clients)
@@ -314,12 +402,27 @@ def coverage(facts,platforms=None):
             counts['required']+=1
             if not has_text(cell.get('detail')):
                 gaps.append(f'{key}/{p} {status} без наблюдения')
-            elif status=='fail':
-                counts['failed']+=1
-            elif status=='pass':
-                counts['passed']+=1
+            elif status in ('pass','fail'):
+                if p=='backend':
+                    if not has_text(cell.get('method')) or cell['method'] not in SERVER_METHODS:
+                        gaps.append(f'{key}/backend укажите способ серверной проверки')
+                        continue
+                    server_seen=True
+                elif cell.get('method')=='e2e':
+                    flow_seen=True
+                counts['failed' if status=='fail' else 'passed']+=1
             else:
                 gaps.append(f'{key}/{p} {status}')
+    scope=set(selected) or {p for clients in rows.values() for p in clients}
+    if scope!={'backend'} and not has_text(facts.get('frontend')):
+        gaps.append('frontend')
+    if not has_text(facts.get('backend')):
+        gaps.append('backend')
+    if 'backend' in scope:
+        if not server_seen:
+            gaps.append('нет самостоятельной проверки бэкенда')
+        if scope.intersection(qa.CLIENTS) and not flow_seen:
+            gaps.append('нет сквозной проверки из клиента (method=e2e)')
     for p in selected:
         if not any(p in clients for clients in rows.values()):
             gaps.append(p+' вне плана')
@@ -365,7 +468,13 @@ def render(d, version, *, inbox=False, uploads=None):
     for c in d['checks']:
         for platform,cell in c.get('cells',{}).items():
             if cell.get('detail'):
-                notes.append(f"{c['id']} · {platform} · {one(cell['detail'])}")
+                detail=one(cell['detail'])
+                method=cell.get('method')
+                if platform=='backend' and has_text(method) and method in SERVER_METHODS:
+                    detail=SERVER_METHODS[method]+' · '+detail
+                elif platform in qa.CLIENTS and method=='e2e':
+                    detail='Сквозная проверка · '+detail
+                notes.append(f"{c['id']} · {platform} · {detail}")
     lines = ['# QA · '+one(d['title']), '']
     for label,value in [('Задача',d['task']),('Версия',version),('Релиз',d.get('release')),
                         ('Дата',d['date']),('Вердикт',verdict),('Вывод','\n'.join(filter(None,notes))),

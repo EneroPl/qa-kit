@@ -15,6 +15,7 @@ evidence/
 *.zip
 *.zip.sha256
 /QA/release-notes.md
+/QA/iOS-Check*.md
 .env
 .env.*
 *.pem

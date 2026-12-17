@@ -19,7 +19,7 @@ import history
 def fixture():
     value=(ROOT/'examples/content.json').read_text('utf8')
     d=json.loads(value.replace('{{task}}','901').replace('{{branch}}','demo'))
-    d.update(task='901',date='2026-12-16',title='Учебная проверка',release='v2.10.0',platforms=qa.PLATFORMS,
+    d.update(task='901',date='2026-12-16',title='Учебная проверка',release='v2.10.0',platforms=qa.CLIENTS,
              branch='demo',planfix='',retests=[],evidence={},comparisons=[])
     return d
 
@@ -56,12 +56,28 @@ with tempfile.TemporaryDirectory() as tmp:
     assert json.loads(invoke('doctor','--no-planfix','--platforms','pc').stdout)['platforms']==['pc']
     assert invoke('doctor','--checkout',str(home),'--expected-branch','develop').returncode
     assert invoke('doctor','--checkout',str(home),'--expected-sha','19ac310').returncode
+    with tempfile.TemporaryDirectory() as backend:
+        (Path(backend)/'qa-revision.txt').write_text('85bc232bd2468bceafa96c4380923a9ce1cc0590')
+        args=['doctor','--backend-checkout',backend,'--platforms','backend']
+        result=invoke(*args,'--expected-backend-sha','85bc232')
+        assert result.returncode==0
+        server=json.loads(result.stdout)
+        assert 'backend' in server and 'frontend' not in server and 'android' not in server
+        for key,value in [('branch','develop'),('sha','19ac310')]:
+            mismatch=invoke(*args,'--expected-backend-'+key,value)
+            assert mismatch.returncode and 'бэкенда' in mismatch.stderr.decode()
     plan=[dict(id='C1',platforms=['pc'],expected='Б')]
     run=dict(frontend='demo',backend='API',plan=plan,checks=[])
     result=json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)
     assert result['verdict']=='other' and result['gaps'] and result['passed']==0
     run['checks']=[dict(id='C1',cells={'pc':dict(status='pass',detail='Б')})]
     assert json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)['verdict']=='ok'
+    result=invoke('coverage','--platforms','pc,backend',raw=json.dumps(run).encode())
+    assert json.loads(result.stdout)['verdict']=='other'
+    run=dict(backend='API',plan=[dict(id='S1',expected='Б')],
+             checks=[dict(id='S1',cells={'backend':dict(status='pass',method='api',detail='GET вернул Б')})])
+    result=invoke('coverage','--platforms','backend',raw=json.dumps(run).encode())
+    assert json.loads(result.stdout)['verdict']=='ok'
     log=b'0 errors\n0 failed\n10 errors\nfailed: private\n'
     markers=json.loads(invoke('summary','--stdin',raw=log).stdout)
     assert not markers['complete'] and markers['markers']['error']['firstLines']==[3,4]
@@ -78,6 +94,51 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not complete(dict(good,numFailedTestSuites=1))
     assert state(home)==start
     assert invoke('--kit-version').stdout.strip()==(home/'qa-acceptance/VERSION').read_bytes().strip()
+
+    # The only new local output is the final, portable iOS assignment.
+    cmd=['ios-handoff','--platforms']
+    for args in [('pc',),('mobile',),('backend',),('pc,backend',),('a16','--host','macos'),('a14','--ios','complete')]:
+        assert json.loads(invoke(*cmd,*args).stdout)=={'needed':False}
+    bug=dict(id='B-01',platform='a14',status='fail',title='Имя сбрасывается',precondition='Редактор',
+             steps=['Изменить название','Сохранить и открыть повторно'],expected='Новое имя',
+             actual='Прежнее имя',reproduced='2 из 2',build='demo 32')
+    def handoff(bugs,*flags,**extra):
+        data=dict(title='Изменение проекта',task=901,environment='develop',bugs=bugs)
+        data.update(extra)
+        return invoke(*cmd,'a14,a16','--host','unknown',*flags,raw=json.dumps(data).encode())
+    for invalid in (dict(steps=[]),dict(title='QA Kit'),dict(title='QA Hub'),dict(title='Codex'),
+                    dict(expected='https://private.invalid'),dict(actual='token=private'),
+                    dict(platform='a61'),dict(status='invalid'),dict(iosChecked=True)):
+        failed=handoff([dict(bug,**invalid)])
+        assert failed.returncode and not failed.stdout and b'private' not in failed.stderr
+    assert handoff([bug],task='../outside').returncode
+    assert handoff([bug,dict(bug,actual='Другой результат')]).returncode
+    assert state(home)==start
+    filtered=[dict(bug,title='Исключить',**r) for r in
+              (dict(platform='pc'),dict(platform='mobile'),dict(status='Исправлен'),dict(status='pass'),
+               dict(status='blocked'),dict(status='Не проверен'),dict(status='unknown'),dict(technical=True))]
+    rows=[bug,dict(bug,platform='a16',status='Повторяется'),*filtered]
+    result=json.loads(handoff(rows).stdout)
+    assert result['needed'] and 'без проверки' in result['warning'] and result['count']==1
+    path=Path(result['path'])
+    assert path.parent.resolve()==home.resolve() and path.name=='iOS-Check-901.md'
+    content=path.read_text('utf8')
+    assert content.count('## B-01')==1 and 'Android 14, Android 16' in content
+    assert all(s in content for s in [*bug['steps'],bug['actual'],bug['expected'],'360 CSS px','2 из 2','Статус на iOS'])
+    assert not any(s in content for s in ['QA Kit','QA Hub','qa.py','Codex','Planfix','Исключить','a14'])
+    assert json.loads(handoff(rows).stdout)==result
+    assert set(state(home))-set(start)=={Path(path.name)}
+    second=dict(bug,id='B-02',status='Частично исправлен')
+    partial=json.loads(handoff([dict(bug,iosChecked=True),second],'--ios','partial').stdout)
+    assert partial['count']==1 and 'часть' in partial['warning']
+    remaining=Path(partial['path']).read_text('utf8')
+    assert 'B-01' not in remaining and 'B-02' in remaining and path.read_text('utf8')==content
+    no_bugs=json.loads(handoff([],limitations='Устройство недоступно',task=None).stdout)
+    empty=Path(no_bugs['path']).read_text('utf8')
+    assert no_bugs['needed'] and not no_bugs['count'] and 'Устройство недоступно' in empty
+    assert 'ожидающих проверки на iOS, нет' in empty and 'Статус на iOS' not in empty
+    assert all(state(home)[file]==value for file,value in start.items())
+    print('OK: iOS handoff, host and platform gates, standalone content, partial and empty coverage')
 
 data=fixture()
 doc=md.assemble(data,'901','v2.10.0',1)

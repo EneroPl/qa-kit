@@ -109,6 +109,66 @@ assert 'mobile=blocked' in doc and 'a14=unknown' in doc
 data['checks'][0]['task']='902'
 reject(md.assemble,data,'901',tag,1)
 
+def backend_scope():
+    server=qa.platform_scope('backend')
+    full=qa.platform_scope('pc,backend')
+    assert server==['backend'] and full==['pc','backend']
+    assert 'backend' not in qa.platform_scope('all') and qa.platform_scope('auto') is None
+    reject(qa.platform_scope,'backend,backend')
+    cell=dict(status='pass',method='api',detail='После PATCH отдельный GET вернул Б')
+    check=dict(id='S1',name='Запись',actions='PATCH и GET',cells={'backend':cell})
+    row=dict(id='S1',expected='Сохранено Б',platforms=server)
+    facts=dict(title='Правка',date='2026-12-17',backend='demo API 2',verdict='ok',plan=[row],checks=[check])
+    assert md.coverage(facts)['verdict']=='ok'
+    text=hub.inbox_body(dict(facts=facts),'901',tag,server)['text']
+    assert 'backend=pass' in text and 'Frontend' not in text and cell['detail'] in text
+    reject(md.assemble,facts,'901',tag,1,scope)
+    reject(md.assemble,dict(facts,backend=''),'901',tag,1,server)
+    for method in (None,'ui','mock','code'):
+        bad=deepcopy(facts)
+        bad['checks'][0]['cells']['backend']['method']=method
+        assert md.coverage(bad,server)['verdict']=='other'
+        reject(hub.inbox_body,dict(facts=bad),'901',tag,server)
+    client=dict(id='UI',name='Имя',actions='Сохранить',cells={'pc':dict(status='pass',detail='Вижу Б')})
+    uirow=dict(id='UI',expected='Вижу Б',platforms=['pc'])
+    ui=dict(facts,frontend='demo 1',plan=[uirow],checks=[client])
+    assert md.coverage(ui,scope)['verdict']=='ok' and md.coverage(ui,full)['verdict']=='other'
+    both=dict(ui,plan=[uirow,row],checks=[client,check])
+    reject(md.assemble,both,'901',tag,1,full)
+    pc=client['cells']['pc']
+    pc.update(method='e2e',detail='Сохранить → PATCH → GET → Б после перезагрузки')
+    assert md.coverage(both,full)['passed']==2
+    text=md.assemble(both,'901',tag,1,full)
+    assert 'Сквозная проверка · '+pc['detail'] in text and 'API · '+cell['detail'] in text
+    pc.update(status='blocked')
+    assert md.coverage(both,full)['verdict']=='other'
+    pc.update(status='fail')
+    assert md.coverage(both,full)['verdict']=='fix'
+    pc.update(status='pass')
+    for i,p in enumerate(full):
+        skipped=deepcopy(both)
+        skipped['plan'][i]['na']={p:'Вне охвата'}
+        skipped['checks'][i]['cells'][p]=dict(status='na',detail='Пропуск')
+        assert md.coverage(skipped,full)['verdict']=='other'
+    cell.update(status='blocked',detail='API недоступен')
+    assert md.coverage(both,full)['verdict']=='other'
+    reject(hub.inbox_body,dict(facts=both),'901',tag,full)
+    cell.update(status='fail',detail='После PATCH отдельный GET вернул А')
+    assert md.coverage(both,full)['verdict']=='fix'
+    reject(md.assemble,both,'901',tag,1,full)
+    bug=dict(id='B1',title='Имя не сохранено',criterion='S1',platforms=server,actual=cell['detail'])
+    text=md.assemble(dict(both,verdict='fix',issues=[bug]),'901',tag,1,full)
+    entry=dict(bug='B1',platform='backend',build='demo API 3',status='Повторяется',note=cell['detail'])
+    entries=hub.observation_entries([entry],{'B1'},server)
+    edited=history.update(text,'901',tag,entries,server)
+    assert 'demo API 3' in edited and 'pc=pass' in edited and 'backend=fail' in edited
+    reject(history.update,text,'901',tag,[dict(entry,platform='pc')],full)
+    print('OK: backend and fullstack evidence, blocked scope, inbox and isolated retest')
+
+
+backend_scope()
+
+
 def gate():
     check=dict(id='C1',name='Значение',actions='Открыть повторно',expected='Б',
                cells={'pc':dict(status='pass',detail='Вижу Б')})
@@ -193,6 +253,13 @@ with patch.object(diagnostics.shutil,'which',return_value='git'), \
     state=diagnostics.checkout_state(ROOT)
     assert git.call_count==1 and state['branch']=='develop' and state['sha']=='abc1234' and state['changedFiles']==1
 
+
+for platform,expected in [('darwin','macOS'),('win32','Windows'),('linux','Linux'),('other','unknown')]:
+    with patch.object(sys,'platform',platform):
+        assert diagnostics.doctor(None,None)['hostOS']==expected
+        if platform=='darwin':
+            args=SimpleNamespace(host='local',platforms='a14',ios='none')
+            assert qa.ios_handoff(args)=={'needed':False}
 
 gate()
 print('OK: acceptance gate, previous observations by client, retest evidence')

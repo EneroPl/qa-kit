@@ -1,23 +1,29 @@
 {
-  "summary": "Проверяем сохранение названия после обновления страницы.",
-  "checks": [
-    {
-      "id": "C-01",
-      "name": "Сохранение названия",
-      "role": "Автор",
-      "precondition": "Открыта запись с правом редактирования.",
-      "actions": "Изменить название, сохранить и обновить страницу.",
-      "expected": "Видно новое название.",
-      "smoke": true,
-      "cells": {
-        "pc": {"status": "pass", "detail": "Новое название осталось после обновления."}
-      }
-    }
-  ],
-  "recap": {
-    "decision": "Учебный пример · проверено на ПК",
-    "scope": "Браузер на ПК",
-    "success": "Новое название сохранилось.",
-    "gaps": "Проверка ограничена сценарием из описания пользователя."
-  }
+  "task": "901",
+  "release": "800",
+  "title": "Переименование проекта",
+  "branch": "develop",
+  "context": "Редактор меняет только название. Выбранный цвет должен остаться прежним.",
+  "recap": {"decision": "Нужна доработка. После сохранения сбрасывается цвет."},
+  "checks": [{
+    "id": "C-01", "name": "Сохранение цвета", "role": "Редактор",
+    "precondition": "Выбран синий цвет", "actions": ["Сменить имя", "Сохранить и открыть повторно"],
+    "expected": "У проекта новое имя и прежний цвет.",
+    "cells": {"pc":{"status":"fail","detail":"Цвет серый"},"a14":{"status":"fail","detail":"Цвет серый"},"ios":"blocked"}
+  }],
+  "issues": [{
+    "id":"B-01", "criterion":"C-01", "title":"После изменения имени сбрасывается цвет",
+    "priority":"P2", "severity":"Minor", "environment":"develop · ПК и Android",
+    "platforms":["pc","android"],
+    "systems":[
+      {"platform":"pc","deviceType":"desktop","os":"Windows","osVersion":"11","browser":"Chrome","browserVersion":"140","viewport":{"width":1440,"height":900},"environment":"develop"},
+      {"platform":"android","deviceType":"phone","model":"Pixel 7","os":"Android","osVersion":"14","appVersion":"3.34.0","build":"123","environment":"develop","backendEnvironment":"develop","locale":"ru-RU"}
+    ],
+    "steps":["Открыть проект с синим цветом","Изменить только имя","Сохранить и открыть проект снова"],
+    "expected":"Цвет остался синим.", "actual":"Цвет стал серым.",
+    "variants":{"android":{"steps":["Коснуться названия","Переименовать проект и вернуться в список"]},
+                "ios":{"steps":["Изменить название и вернуться жестом назад"]}}
+  }],
+  "questions":[{"id":"Q-01","to":"design","text":"Как обозначить цвет по умолчанию?","reason":"В материалах нет этого состояния."}],
+  "retests":[]
 }

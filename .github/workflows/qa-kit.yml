@@ -55,7 +55,7 @@ jobs:
           python tests/kit.py
       - name: Test client selection and tracker restrictions
         run: python tests/scope.py
-      - name: Test Markdown and QA Hub on a temporary loopback server
+      - name: Test QA Bot on a temporary loopback server
         run: python tests/hub.py
       - name: Test CLI and synthetic reports in Chrome
         if: runner.os != 'macOS'

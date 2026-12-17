@@ -92,7 +92,7 @@ def doctor(checkout, platforms, *, sdk=None, ports=None, backend=None):
                 result['nodeVersion']=version
         except (OSError,subprocess.SubprocessError):
             pass
-    if sdk or platforms and set(platforms) & {'a14', 'a16'}:
+    if sdk or platforms and set(platforms) & {'a14', 'a16', 'android'}:
         result['android'] = android_tools(sdk)
     if ports:
         result['localhost'] = local_ports(ports)

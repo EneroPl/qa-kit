@@ -12,9 +12,9 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parent
 CLIENTS = {'pc':'ПК','mobile':'Мобильный веб','a14':'Android 14','a16':'Android 16'}
-PLATFORMS = {**CLIENTS,'backend':'Бэкенд'}
+PLATFORMS = {**CLIENTS,'backend':'Бэкенд','ios':'iOS','android':'Android'}
 STATUSES = ['Исправлен','Повторяется','Частично исправлен','Повторно открыт','Не проверен','Заблокирован']
-ANDROID = {'a14','a16'}
+ANDROID = {'a14','a16','android'}
 
 
 class Problem(ValueError):
@@ -81,9 +81,11 @@ def ios_handoff(args):
 def main(args=None):
     args = sys.argv[1:] if args is None else args
     if args[:1]==['hub']:
+        raise Problem('Доступ к QA Hub отключён. Используйте python qa.py bot --help.')
+    if args[:1]==['bot']:
         import hub
         return hub.main(args[1:])
-    parser = argparse.ArgumentParser(description='QA Kit. Команды документов — qa.py hub --help')
+    parser = argparse.ArgumentParser(description='QA Kit. Команды документов — qa.py bot --help')
     parser.add_argument('--kit-version',action='version',version=(ROOT/'qa-acceptance'/'VERSION').read_text('utf8').strip())
     commands = parser.add_subparsers(dest='command',required=True)
     doctor = commands.add_parser('doctor',help='Диагностика без запуска клиента и записи результатов')

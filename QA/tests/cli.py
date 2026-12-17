@@ -12,8 +12,6 @@ sys.dont_write_bytecode=True
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 import qa
-import mdreport as md
-import history
 
 
 def fixture():
@@ -46,11 +44,13 @@ with tempfile.TemporaryDirectory() as tmp:
     start=state(home)
     def invoke(*args,raw=b'not even valid JSON'):
         return subprocess.run([sys.executable,'-X','utf8','qa.py',*args],cwd=home,timeout=15,
-                              env={**os.environ,'QA_HUB_URL':'invalid'},input=raw,capture_output=True)
-    for cmd in ('publish','update-bug','publish-plan','publish-results'):
-        task=['--task','901'] if cmd in ('publish','update-bug') else []
-        call=invoke('hub',cmd,'--release','v2.10.0',*task)
-        assert call.returncode and 'Без разрешения' in call.stderr.decode(),cmd
+                              env={**os.environ,'QA_KIT_ORIGIN':'invalid'},input=raw,capture_output=True)
+    for flags in ([],['--media-stdin']):
+        call=invoke('bot','send',*flags)
+        assert call.returncode and 'Без разрешения' in call.stderr.decode() and not call.stdout
+    for old in ('publish','get','pair','update-bug','publish-plan','publish-results','materials','resume'):
+        assert invoke('hub',old,'--approve').returncode
+    assert state(home)==start
     for old in ('init','save','build','cycle','checkpoint','bank','assign','run','plan','record','import-retest','add'):
         assert invoke(old,'--task','901').returncode
     assert json.loads(invoke('doctor','--no-planfix','--platforms','pc').stdout)['platforms']==['pc']
@@ -140,12 +140,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert all(state(home)[file]==value for file,value in start.items())
     print('OK: iOS handoff, host and platform gates, standalone content, partial and empty coverage')
 
-data=fixture()
-doc=md.assemble(data,'901','v2.10.0',1)
-item=dict(bug='QA-901-001',platform='pc',status='Исправлен',build='demo',note='Пройдено')
-after=history.update(doc,'901','v2.10.0',[item])
-assert after.count('Ретест ·')==1
-assert md.merge(after,doc,'901','v2.10.0')==after
 if '--browser' in sys.argv:
     browser()
-print('OK: approval required before input, no local data or legacy writes, report history retained')
+print('OK: approval required before input, no local data or legacy writes, old transport disabled')

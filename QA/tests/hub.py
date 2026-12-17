@@ -259,11 +259,13 @@ def exercise():
         failed=send(changed)
         assert not failed['saved'] and str(status) in failed['reason']
         path,=Path.cwd().glob('*.md')
-        assert Path(failed['backup'])==path
+        # The Windows runner can expose a short path for the same temporary directory.
+        reported=Path(failed['backup'])
+        assert reported.is_absolute() and reported.samefile(path)
         text=path.read_text('utf8')
         assert s.token not in text and 'B-01' in text and 'Q-01' in text and 'Pixel 7' in text
         if status==409:
-            assert send(changed)['backup']==str(path) and len(list(Path.cwd().glob('*.md')))==1
+            assert send(changed)['backup']==failed['backup'] and len(list(Path.cwd().glob('*.md')))==1
         path.unlink()
     assert '/forbidden' not in s.calls and '/api/reports/inbox' not in s.calls
     assert s.calls.count('/api/pair')==3

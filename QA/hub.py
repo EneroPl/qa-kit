@@ -31,7 +31,9 @@ ID=r'[a-f0-9]{32}'
 KEY=r'[A-Za-z0-9_-]{12,100}'
 MISSING='/api/requests/unreported'
 NUMBER=r'[1-9][0-9]{0,9}'
-QUEUE=re.compile(re.escape(MISSING)+r'\?limit=(?:[1-9]|10)(?:&after='+NUMBER+r')?')
+TARGET=r'(?:bug|task)='+NUMBER
+QUEUE=re.compile(re.escape(MISSING)+r'\?limit=(?:[1-9]|10)(?:&after='+NUMBER+r')?(?:&'+TARGET+r')?')
+SUBMIT=re.compile(re.escape(MISSING)+r'(?:\?'+TARGET+r')?')
 MEDIA=r'[a-f0-9]{64}\.(?:png|jpg|gif|webp|mp4|webm)'
 ROUTES=re.compile(r'/api/(?:requests/'+KEY+r'|reports/'+ID+r'/(?:items/'+md.KEY+r'|media/'+MEDIA+r'|report\.md|report\.json|templates\.json))')
 FORM_LIMIT=64*1024**2
@@ -158,7 +160,7 @@ class Client:
         pairing=path=='/api/pair'
         publishing=path=='/api/reports'
         need((method=='GET' and (ROUTES.fullmatch(path) or QUEUE.fullmatch(path))) or
-             (method=='POST' and (pairing or publishing or path==MISSING or re.fullmatch('/api/reports/'+ID+'/open',path))),
+             (method=='POST' and (pairing or publishing or SUBMIT.fullmatch(path) or re.fullmatch('/api/reports/'+ID+'/open',path))),
              'Недопустимая команда QA Bot.')
         headers={'Accept':'application/json'}
         if not pairing:
@@ -443,13 +445,36 @@ def document(client,identifier,name):
     return value
 
 
-def missing(client,limit,after):
+def target_filter(bug,task):
+    need(not (bug is not None and task is not None),'Укажите только одну цель.')
+    fields={k:v for k,v in [('bug',bug),('task',task)] if v is not None}
+    need(all(isinstance(v,str) and re.fullmatch(NUMBER,v) for v in fields.values()),
+         'Укажите числовой номер задачи или бага.')
+    return fields
+
+
+def missing(client,limit,after,target=None):
+    need(after is None or re.fullmatch(NUMBER,after),'Проверьте номер для продолжения списка.')
     path=MISSING+'?limit='+str(limit)+('&after='+after if after is not None else '')
-    data=client.request('GET',path)
+    if target:
+        path+='&'+urllib.parse.urlencode(target)
+    try:
+        data=client.request('GET',path)
+    except HTTPError as exc:
+        if target and exc.status in (404,409):
+            raise qa.Problem('Цель не найдена или связь неоднозначна. Проверьте номер и рабочий релиз.') from None
+        raise
     error='Проверьте ответ очереди QA Bot.'
     need(isinstance(data,dict) and type(data.get('total')) is int and isinstance(data.get('items'),list)
          and len(data['items'])<=min(limit,data['total']),error)
     items=[]
+    result=dict(total=data['total'],items=items)
+    if target:
+        scope=data.get('scope')
+        need(isinstance(scope,dict) and set(scope)=={'task','release'}|set(target)
+             and all(isinstance(v,str) and re.fullmatch(NUMBER,v) for v in scope.values())
+             and target.items()<=scope.items(),'QA Bot не подтвердил выбранную цель. Операция остановлена.')
+        result.update(scope=scope,existing=[])
     last=int(after or 0)
     for row in data['items']:
         need(isinstance(row,dict) and all(isinstance(row.get(k),str) and re.fullmatch(NUMBER,row[k])
@@ -457,17 +482,33 @@ def missing(client,limit,after):
              and isinstance(row.get('revision'),str) and re.fullmatch(ID,row['revision']),error)
         last=int(row['bug'])
         item={key:row[key] for key in ('bug','task','release','revision')}
+        if target:
+            need(scope.items()<=item.items(),error)
         for key in ('title','description'):
             text=row.get(key)
             need(isinstance(text,str) and len(text)<=20000,error)
             item[key]='\n'.join(line for line in text.splitlines() if not history.SENSITIVE.search(line))
         items.append(item)
+    if target:
+        saved=data.get('existing')
+        need(isinstance(saved,list) and len(saved)+len(items)<=limit,error)
+        seen={row['bug'] for row in items}
+        for row in saved:
+            need(isinstance(row,dict) and all(isinstance(row.get(k),str) and re.fullmatch(p,row[k])
+                 for k,p in [('bug',NUMBER),('id',ID),('item',md.KEY)])
+                 and row['bug'] not in seen and int(row['bug'])>int(after or 0)
+                 and row['bug']==target.get('bug',row['bug']),error)
+            seen.add(row['bug'])
+            result['existing'].append({k:row[k] for k in ('bug','id','item')})
+            last=max(last,int(row['bug']))
     cursor=data.get('next')
-    need(cursor is None or (items and cursor==items[-1]['bug']),error)
-    return dict(total=data['total'],items=items,next=cursor)
+    need(cursor is None or (last>int(after or 0) and cursor==str(last)),error)
+    result['next']=cursor
+    return result
 
 
-def backfill(client,payload):
+def backfill(client,payload,target=None):
+    path=MISSING+('?'+urllib.parse.urlencode(target) if target else '')
     rows=payload if isinstance(payload,list) else [payload]
     need(1<=len(rows)<=10,'Передайте от 1 до 10 описаний.')
     seen=set()
@@ -478,6 +519,8 @@ def backfill(client,payload):
              and isinstance(row['revision'],str) and re.fullmatch(ID,row['revision'])
              and row['bug'] not in seen,'Проверьте номер, редакцию и поля описания.')
         seen.add(row['bug'])
+        if target and 'bug' in target:
+            need(row['bug']==target['bug'],'Баг не соответствует запросу.')
         steps=row.get('steps',[])
         need(isinstance(steps,list) and ('steps' not in row or 1<=len(steps)<=50),'Проверьте шаги.')
         for value in steps+[row[k] for k in ('summary','expected','actual') if k in row]:
@@ -487,8 +530,9 @@ def backfill(client,payload):
     for row in rows:
         bug,revision=row['bug'],row['revision']
         try:
-            receipt=client.request('POST',MISSING,packed(row))
-            if not isinstance(receipt,dict) or receipt.get('id')!=revision or receipt.get('bug')!=bug:
+            receipt=client.request('POST',path,packed(row))
+            if (not isinstance(receipt,dict) or receipt.get('id')!=revision or receipt.get('bug')!=bug
+                    or (target and not target.items()<=receipt.items())):
                 raise Uncertain('Не подтверждено сохранение.')
             results.append(dict(bug=bug,id=revision,saved=True))
         except HTTPError as exc:
@@ -523,6 +567,10 @@ def main(args):
     missing_cmd.add_argument('--after')
     fill=commands.add_parser('backfill',help='Сохранить описания без проведения теста из JSON в stdin')
     fill.add_argument('--approve',action='store_true')
+    for command in (missing_cmd,fill):
+        scope=command.add_mutually_exclusive_group()
+        scope.add_argument('--bug',help='Номер одного бага Planfix')
+        scope.add_argument('--task',help='Номер основной задачи Planfix')
     pairing=commands.add_parser('pair',help='Подключить QA Kit кодом из лички @qa_yg_hub_bot')
     pairing.add_argument('--stdin',action='store_true',help='Получить код из stdin без окна и без эха в терминале')
     pairing.add_argument('--replace',action='store_true',help='Заменить существующую привязку при вводе из stdin')
@@ -546,11 +594,11 @@ def main(args):
             cmd.add_argument('name',choices=('report.json','templates.json','report.md'))
     a=parser.parse_args(args)
     if a.action=='missing':
-        print(qa.inline(missing(Client(),a.limit,a.after)))
+        print(qa.inline(missing(Client(),a.limit,a.after,target_filter(a.bug,a.task))))
         return
     if a.action=='backfill':
         need(a.approve,'Без разрешения описания не отправляются.')
-        print(qa.inline(backfill(Client(),read_input(sys.stdin.buffer,False)[0])))
+        print(qa.inline(backfill(Client(),read_input(sys.stdin.buffer,False)[0],target_filter(a.bug,a.task))))
         return
     if a.action=='clear':
         print(qa.inline(clear(a.handle)))

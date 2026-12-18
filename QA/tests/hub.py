@@ -82,6 +82,17 @@ class Bot(BaseHTTPRequestHandler):
             entry=dict(bug='904',task='901',release='800',revision=s.id,title='Bug: date',
                        description='Example\npassword: test\nSecond',extra='not part of the contract')
             return self.answer(200,dict(total=1,items=[entry],next=None))
+        if self.path=='/api/requests/unreported?limit=5&bug=904':
+            return self.answer(200,dict(total=0,items=[],next=None,scope=dict(bug='904',task='901',release='800'),
+                                        existing=[dict(bug='904',id=s.id,item='PF-904')]))
+        if self.path=='/api/requests/unreported?limit=1&task=901':
+            return self.answer(200,dict(total=1,items=[],next='904',scope=dict(task='901',release='800'),
+                                        existing=[dict(bug='904',id=s.id,item='PF-904')]))
+        if self.path=='/api/requests/unreported?limit=1&after=904&task=901':
+            entry=dict(bug='905',task='901',release='800',revision=s.id,title='Bug: time',description='Example')
+            return self.answer(200,dict(total=1,items=[entry],next=None,scope=dict(task='901',release='800'),existing=[]))
+        if self.path=='/api/requests/unreported?limit=5&task=902':
+            return self.answer(200,dict(total=0,items=[],next=None))
         if self.path==s.base+'/items/PF-904':
             return self.answer(200,dict(id='PF-904',planfixId='904',kind='bug',summary='Date'))
         if self.path.startswith('/api/requests/'):
@@ -107,7 +118,7 @@ class Bot(BaseHTTPRequestHandler):
             return self.answer(200,{'token':s.token})
         if auth!='Bearer '+s.token:
             return self.answer(401,{})
-        if self.path=='/api/requests/unreported':
+        if self.path in ('/api/requests/unreported','/api/requests/unreported?bug=904','/api/requests/unreported?task=901'):
             card=json.loads(raw)
             if card['bug']=='905':
                 return self.answer(409,{})
@@ -220,6 +231,18 @@ def exercise():
     assert hub.backfill(c,dict(card,summary='Date'))['results'][0]['saved'] is True
     assert hub.backfill(c,dict(card,summary='Date',expected='Other'))['results'][0]['saved'] is None
     assert s.calls.count(hub.MISSING)==4
+    scoped=run_cli(['missing','--bug','904'])[0]
+    assert scoped['existing']==[dict(bug='904',id=s.id,item='PF-904')] and not scoped['items']
+    assert run_cli(['missing','--task','902'])[2]
+    assert run_cli(['missing','--task','901&bug=904'])[2]
+    first=run_cli(['missing','--task','901','--limit','1'])[0]
+    assert not first['items'] and first['next']=='904'
+    second=run_cli(['missing','--limit','1','--after',first['next'],'--task','901'])[0]
+    assert second['items'][0]['bug']=='905'
+    assert run_cli(['backfill','--approve','--bug','905'],hub.packed(card))[2]
+    for flag,number in [('--bug','904'),('--task','901')]:
+        answer=run_cli(['backfill','--approve',flag,number],hub.packed(card))[0]
+        assert answer['results'][0]['saved'] and s.calls[-1]==hub.MISSING+'?'+flag[2:]+'='+number
     with patch.object(hub,'credential',return_value=old):
         assert '401' in reject(hub.receipt,c,'a'*12)
     s.link=s.url+'/open#'+secrets.token_urlsafe(24)

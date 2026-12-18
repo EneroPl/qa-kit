@@ -346,6 +346,11 @@ def receipt(client,key):
     return saved(client.request('GET','/api/requests/'+key))
 
 
+def confirmation(client,identifier):
+    # Only the authenticated page belongs in a receipt. The browser ticket stays in show().
+    return dict(saved=True,id=identifier,reportUrl=client.origin+'/r/'+identifier+'/')
+
+
 def backup(report,reason):
     text=md.fallback(report,reason)
     data=text.encode()
@@ -357,8 +362,8 @@ def backup(report,reason):
     return dict(saved=False,reason=reason,backup=str(path.resolve()))
 
 
-def send(client,payload,files,platforms,*,approved=False):
-    need(approved,'Без разрешения отчёт не создаётся.')
+def send(client,payload,files,platforms,*,approved=True):
+    need(approved,'Отправка отчёта отключена.')
     report=md.report(payload,platforms)
     try:
         data,mime,key=encode(report,files)
@@ -378,7 +383,7 @@ def send(client,payload,files,platforms,*,approved=False):
                         (str(error) if isinstance(error,qa.Problem) else 'Нет связи с QA Bot.'))
     except (qa.Problem,OSError) as error:
         return backup(report,str(error) if isinstance(error,qa.Problem) else 'Нет доступа к хранилищу QA Bot.')
-    result=dict(saved=True,id=identifier)
+    result=confirmation(client,identifier)
     try:
         show(client,identifier)
         result['opened']=True
@@ -574,8 +579,9 @@ def main(args):
     pairing=commands.add_parser('pair',help='Подключить QA Kit кодом из лички @qa_yg_hub_bot')
     pairing.add_argument('--stdin',action='store_true',help='Получить код из stdin без окна и без эха в терминале')
     pairing.add_argument('--replace',action='store_true',help='Заменить существующую привязку при вводе из stdin')
-    publish=commands.add_parser('send',help='Согласованный отчёт из stdin')
-    publish.add_argument('--approve',action='store_true')
+    publish=commands.add_parser('send',help='Отправить результаты проверки из stdin в QA Bot')
+    # Accept legacy QA Kit invocations. Only backfill still needs a separate flag.
+    publish.add_argument('--approve',action='store_true',help=argparse.SUPPRESS)
     publish.add_argument('--platforms')
     publish.add_argument('--media-stdin',action='store_true')
     commands.add_parser('receipt',help='Сверить квитанцию по requestKey из JSON в stdin')
@@ -604,9 +610,8 @@ def main(args):
         print(qa.inline(clear(a.handle)))
         return
     if a.action=='send':
-        need(a.approve,'Без разрешения отчёт не создаётся и не отправляется.')
         payload,files=read_input(sys.stdin.buffer,a.media_stdin)
-        result=send(Client(),payload,files,qa.platform_scope(a.platforms),approved=True)
+        result=send(Client(),payload,files,qa.platform_scope(a.platforms))
         print(qa.inline(result))
         if result['saved'] is not True:
             raise SystemExit(2)
@@ -625,7 +630,7 @@ def main(args):
         result=pair(client,prompt(from_stdin=a.stdin))
     elif a.action=='receipt':
         response=read_input(sys.stdin.buffer,False)[0]
-        result={'id':receipt(client,response['requestKey']),'saved':True}
+        result=confirmation(client,receipt(client,response['requestKey']))
     elif a.action=='open':
         show(client,a.id)
         result={'opened':True}

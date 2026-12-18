@@ -47,7 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
                               env={**os.environ,'QA_KIT_ORIGIN':'invalid'},input=raw,capture_output=True)
     for flags in ([],['--media-stdin']):
         call=invoke('bot','send',*flags)
-        assert call.returncode and 'Без разрешения' in call.stderr.decode() and not call.stdout
+        assert call.returncode and 'Traceback' not in call.stderr.decode() and not call.stdout
     for old in ('publish','get','pair','update-bug','publish-plan','publish-results','materials','resume'):
         assert invoke('hub',old,'--approve').returncode
     assert state(home)==start
@@ -142,4 +142,4 @@ with tempfile.TemporaryDirectory() as tmp:
 
 if '--browser' in sys.argv:
     browser()
-print('OK: approval required before input, no local data or legacy writes, old transport disabled')
+print('OK: malformed input rejected, no local data or legacy writes, old transport disabled')

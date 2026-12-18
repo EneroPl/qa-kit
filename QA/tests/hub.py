@@ -24,9 +24,9 @@ import hub
 import qa
 
 
-def reject(fn,*args):
+def reject(fn,*args,**kwargs):
     try:
-        fn(*args)
+        fn(*args,**kwargs)
     except qa.Problem as exc:
         return str(exc)
     raise AssertionError('Expected rejection')
@@ -146,7 +146,8 @@ class Bot(BaseHTTPRequestHandler):
         if key in s.saved and s.saved[key]!=report:
             return self.answer(409,{})
         s.saved[key]=report
-        s.row=report['issues'][0]
+        if report['issues']:
+            s.row=report['issues'][0]
         if s.lose:
             self.close_connection=True
             self.connection.shutdown(socket.SHUT_RDWR)
@@ -171,10 +172,11 @@ def vault(url,token=None):
 def exercise():
     c=hub.Client(s.url)
     def send(data,files=None):
-        return hub.send(c,data,files or {},None,approved=True)
+        return hub.send(c,data,files or {},None)
     reject(c.request,'GET','/api/releases')
     reject(c.request,'POST','/api/reports/inbox')
     reject(hub.send,c,{}, {},None)
+    assert 'отключена' in reject(hub.send,c,example,{},None,approved=False)
     assert not s.calls and not list(Path.cwd().iterdir())
     def run_cli(args,line=b''):
         out=io.StringIO()
@@ -248,15 +250,17 @@ def exercise():
     s.link=s.url+'/open#'+secrets.token_urlsafe(24)
     example['issues'][0]['planfixId']=904
     with patch.object(hub,'open_browser') as browser:
-        result=send(example)
+        result=run_cli(['send'],hub.packed(example))[0]
         assert s.row['planfixId']=='904'
-        assert result==dict(saved=True,id=s.id,opened=True)
+        page=s.url+'/r/'+s.id+'/'
+        assert result==dict(saved=True,id=s.id,opened=True,reportUrl=page)
         browser.assert_called_once_with(s.link)
         assert s.link not in str(result) and s.token not in str(result)
         browser.reset_mock()
         s.link='https://other.invalid/open#'+secrets.token_urlsafe(24)
         result=send(example)
         assert result['saved'] and not result['opened'] and s.keys[-1]==s.keys[-2]
+        assert result['reportUrl']==page and s.link not in str(result)
         browser.assert_not_called()
         s.link=s.url+'/open#'+secrets.token_urlsafe(24)
         browser.side_effect=OSError(s.link)
@@ -273,14 +277,34 @@ def exercise():
         assert s.keys[-1]!=s.keys[-2]
         s.lose=True
         count=len(s.keys)
-        assert send(decoded,files)['saved'] and len(s.keys)==count+1
+        assert send(decoded,files)['reportUrl']==page and len(s.keys)==count+1
         assert s.calls[-2]=='/api/requests/'+s.keys[-1] and s.keys[-1]==s.keys[-2]
         s.receipts=False
         result=send(example)
         assert result['saved'] is None and result['requestKey']==s.keys[-1] and len(s.keys)==count+2
+        assert 'reportUrl' not in result
         s.lose=False
         s.receipts=True
         assert hub.receipt(c,result['requestKey'])==s.id
+        confirmed=run_cli(['receipt'],hub.packed({'requestKey':result['requestKey']}))[0]
+        assert confirmed==dict(saved=True,id=s.id,reportUrl=page) and len(s.keys)==count+2
+        clean=dict(task='901',checks=[dict(id='C1',name='Icon',cells={'pc':'pass'})])
+        for flags in ([],['--approve']):
+            result=run_cli(['send','--platforms','pc',*flags],hub.packed(clean))[0]
+            assert result==dict(saved=True,id=s.id,opened=True,reportUrl=page)
+        assert s.keys[-1]==s.keys[-2] and not s.saved[s.keys[-1]]['issues']
+        # A retry and a second independent run may have exactly the same facts.
+        before=len(s.saved)
+        first,second=secrets.token_hex(16),secrets.token_hex(16)
+        for key in (first,first,second):
+            payload=dict(requestKey=key,facts=clean)
+            result=run_cli(['send'],hub.packed(payload))[0]
+            assert result['saved'] and s.keys[-1]==key
+        assert len(s.saved)==before+2 and s.saved[first]==s.saved[second]
+        assert 'requestKey' not in s.saved[first]
+        requests=len(s.calls)
+        assert 'Без разрешения' in run_cli(['backfill'],hub.packed(card))[2]
+        assert len(s.calls)==requests
     assert not list(Path.cwd().iterdir())
     row=hub.item(c,s.id,'B-01')
     assert row['id']=='B-01'
@@ -313,6 +337,7 @@ def exercise():
         s.status=status if status!=409 else None
         failed=send(changed)
         assert not failed['saved'] and str(status) in failed['reason']
+        assert 'reportUrl' not in failed
         path,=Path.cwd().glob('*.md')
         # The Windows runner can expose a short path for the same temporary directory.
         reported=Path(failed['backup'])

@@ -1,13 +1,13 @@
 # Вложения в QA Bot
 
-Только для согласованного отчёта привяжи исходные файлы к конкретному багу или вопросу в `attachments`. Запись содержит `file` (например, `screen-1.png`), `device` из `pc`, `android`, `ios`, `web`, `app`, `all` и при необходимости `label`. Имена простые латинские без путей, совпадают с именами передаваемых файлов. Не загружай файлы по ссылкам в описании. Не прикладывай персональные данные и секреты.
+Если есть относящиеся к проверке вложения, привяжи исходные файлы к конкретному багу или вопросу в `attachments`. Запись содержит `file` (например, `screen-1.png`), `device` из `pc`, `android`, `ios`, `web`, `app`, `all` и при необходимости `label`. Имена простые латинские без путей, совпадают с именами передаваемых файлов. Не загружай файлы по ссылкам в описании. Не прикладывай персональные данные и секреты.
 
 Пределы — 24 файла, каждый до 32 МиБ, форма до 64 МиБ, JSON до 1 МиБ. Допустимы PNG, JPEG, GIF, WebP, MP4 и WebM. Отправляй исходные байты без Base64. Для полученного в памяти снимка из папки QA используй следующий вызов после добавления записи `{"file":"screen-1.png","device":"pc"}` в `attachments`.
 
 ```python
 import hub, subprocess, sys
 stream = hub.media_input(payload, {"screen-1.png": screenshot_bytes})
-result = subprocess.run([sys.executable, "qa.py", "bot", "send", "--approve", "--media-stdin"],
+result = subprocess.run([sys.executable, "qa.py", "bot", "send", "--media-stdin"],
                         input=stream, capture_output=True)
 ```
 

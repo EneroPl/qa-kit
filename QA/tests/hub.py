@@ -305,6 +305,24 @@ def exercise():
         requests=len(s.calls)
         assert 'Без разрешения' in run_cli(['backfill'],hub.packed(card))[2]
         assert len(s.calls)==requests
+        dev=deepcopy(request)
+        dev['featureDevelopment']=True
+        dev['checks'][0]['cells']={p:dict(status='pass',detail='Синий') for p in ('pc','a14')}
+        dev['recap']={'decision':'После исправления цвет сохраняется.'}
+        dev['issues'][0].update(foundDuringDevelopment=True,developmentFix='Сохранили цвет.',
+                                attachments=[dict(file='one.jpg',device='android',label='До'),
+                                             dict(file='two.mp4',device='android',label='После')])
+        dev['questions']=[]
+        dev['retests']=[dict(bug='B-01',platform=p,build='42',note='Цвет синий',status='Исправлен',
+                             conditionMet=True,expectedMet=True) for p in ('pc','a14')]
+        previous=s.row
+        assert run_cli(['send','--media-stdin'],hub.media_input(dev,s.files))[0]['saved']
+        item=hub.item(c,s.id,'B-01')
+        assert item['foundDuringDevelopment'] and item['fixedDuringDevelopment']
+        assert item['actual']==dev['issues'][0]['actual'] and len(s.saved[s.keys[-1]]['retests'])==2
+        assert [a['label'] for a in item['attachments']]==['До','После']
+        assert run_cli(['find',s.id,'--platform','android'])[0][0]['fixedDuringDevelopment']
+        s.row=previous
     assert not list(Path.cwd().iterdir())
     row=hub.item(c,s.id,'B-01')
     assert row['id']=='B-01'

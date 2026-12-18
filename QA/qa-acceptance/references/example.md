@@ -25,3 +25,27 @@
 ```
 
 После преобразования у `B1` будут `platforms` со значением `["android"]` и два объекта `systems` с версиями ОС 14 и 16. Передавать одновременно словарь и те же объекты вручную не нужно.
+
+## Пример проверки при разработке фичи
+
+Пользователь поручил реализовать переименование и в ходе разработки запустил проверку через `qa-acceptance`. В сборке 41 обнаружили сброс цвета, затем исправили и перепроверили. Пример объекта `facts` для отправки с двумя вложениями
+
+```json
+{
+  "task":"901","featureDevelopment":true,"frontend":"demo 42","backend":"demo API 2",
+  "recap":{"decision":"В сборке 42 цвет сохраняется. Исправление B1 проверено на ПК."},
+  "checks":[{"id":"C1","name":"Цвет после переименования","cells":{"pc":{"status":"pass","detail":"После повторного открытия цвет синий."}}}],
+  "issues":[{
+    "id":"B1","criterion":"C1","title":"При переименовании сбрасывается цвет",
+    "foundDuringDevelopment":true,"developmentFix":"В запросе переименования сохранили выбранный цвет.",
+    "systems":[{"platform":"pc","deviceType":"desktop","build":"41","environment":"develop"}],
+    "environment":"ПК, develop, сборка 41","priority":"P2","severity":"Minor",
+    "steps":["Переименовать синий проект","Открыть снова"],"expected":"Цвет синий.","actual":"Цвет серый.",
+    "attachments":[{"file":"before.jpg","device":"pc","label":"До исправления · ПК · 41"},
+                   {"file":"after.mp4","device":"pc","label":"После исправления · ПК · 42"}]
+  }],
+  "retests":[{"bug":"B1","platform":"pc","status":"Исправлен","build":"42","note":"После переименования и открытия цвет синий.","conditionMet":true,"expectedMet":true}]
+}
+```
+
+У `B1` оба признака будут истинны. Если повторную проверку не выполнили, `fixedDuringDevelopment` останется ложным.

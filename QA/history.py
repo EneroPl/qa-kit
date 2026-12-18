@@ -107,5 +107,9 @@ def select(report,filters):
         matches=[system(s) for s in item.get('systems',[])]
         matches=[s for s in matches if all(s.get(k)==v for k,v in filters.items())]
         if matches or not filters:
-            result.append(dict(id=item['id'],title=clean(item['title']),systems=matches))
+            row=dict(id=item['id'],title=clean(item['title']),systems=matches)
+            for flag in ('foundDuringDevelopment','fixedDuringDevelopment'):
+                if type(item.get(flag)) is bool:
+                    row[flag]=item[flag]
+            result.append(row)
     return result

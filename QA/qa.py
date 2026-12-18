@@ -93,6 +93,7 @@ def main(args=None):
     doctor.add_argument('--no-planfix',action='store_true',help=argparse.SUPPRESS)
     doctor.add_argument('--ports')
     doctor.add_argument('--sdk',type=Path)
+    doctor.add_argument('--devices',action='store_true',help='Число возможных устройств для указанных мобильных платформ')
     doctor.add_argument('--checkout',type=Path,help='Только указанный проект')
     doctor.add_argument('--backend-checkout',type=Path)
     doctor.add_argument('--expected-branch')
@@ -125,7 +126,7 @@ def main(args=None):
         print(inline(diagnostics.summary(a.file,exit_code=a.exit_code,expected=a.expected_tests)))
     else:
         result=diagnostics.doctor(a.checkout,platform_scope(a.platforms),sdk=a.sdk,ports=a.ports,
-                                  backend=a.backend_checkout)
+                                  backend=a.backend_checkout,devices=a.devices)
         print(inline(result))
         for key,label,branch,sha in (
             ('frontend','фронтенда',a.expected_branch,a.expected_sha),

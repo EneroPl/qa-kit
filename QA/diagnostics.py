@@ -41,19 +41,62 @@ def checkout_state(base):
     return state
 
 
-def android_tools(sdk=None):
+def android_tool(sdk,folder,exe):
     home = Path.home()
     roots = [sdk] if sdk else [
         os.getenv('ANDROID_HOME'), os.getenv('ANDROID_SDK_ROOT'),
         Path(os.environ['LOCALAPPDATA']) / 'Android/Sdk' if os.getenv('LOCALAPPDATA') else None,
         home / 'Android/Sdk', home / 'Library/Android/sdk',
         Path('D:/Android/Sdk') if os.name == 'nt' else None]
-    def installed(folder, exe):
-        filename = exe + ('.exe' if os.name == 'nt' else '')
-        return bool((not sdk and shutil.which(exe)) or
-                    any((Path(p)/folder/filename).is_file() for p in roots if p))
-    return {'adb': installed('platform-tools', 'adb'), 'emulator': installed('emulator', 'emulator'),
+    filename = exe + ('.exe' if os.name == 'nt' else '')
+    paths = (Path(p)/folder/filename for p in roots if p)
+    return (not sdk and shutil.which(exe)) or next((str(p) for p in paths if p.is_file()),None)
+
+
+def android_tools(sdk=None):
+    return {'adb': bool(android_tool(sdk,'platform-tools','adb')),
+            'emulator': bool(android_tool(sdk,'emulator','emulator')),
             'java': bool(shutil.which('java')), 'device': 'не проверялось'}
+
+
+def device_candidates(platforms,sdk=None):
+    """Count possible targets from host listings only. Never return names or serials."""
+    def listing(tool,*args):
+        if not tool:
+            return None
+        try:
+            return subprocess.check_output([tool,*args],stderr=subprocess.DEVNULL,timeout=8,
+                                           text=True,encoding='utf8',errors='replace').splitlines()
+        except (OSError,subprocess.SubprocessError):
+            return None
+
+    scope=set(platforms or [])
+    result={}
+    if scope & {'mobile','android','a14','a16'}:
+        lines=listing(android_tool(sdk,'platform-tools','adb'),'devices','-l')
+        result['android']=None if lines is None else sum(
+            1 for line in lines if re.match(r'^\S+\s+device(?:\s|$)',line)
+            and not re.search(r'^emulator-|\b(?:model|product|device):(?:sdk_|generic|emulator|vbox|goldfish|ranchu)',line,re.I)
+            and (':' not in line.split()[0] or '._adb-tls-connect.' in line.split()[0]))
+    if scope & {'mobile','ios'}:
+        lines=listing(shutil.which('idevice_id'),'-l')
+        if lines is not None:
+            result['ios']=sum(1 for line in lines if re.fullmatch(r'[\da-fA-F-]{20,48}',line.strip()))
+        elif sys.platform=='darwin':
+            lines=listing(shutil.which('xcrun'),'xctrace','list','devices')
+            count=None
+            for line in lines or []:
+                if line.strip()=='== Devices ==':
+                    count=0
+                elif count is not None and line.startswith('=='):
+                    break
+                elif count is not None and re.search(
+                        r'\(\d+(?:\.\d+){1,2}\)\s+\((?:[\da-fA-F]{40}|[\da-fA-F]{8}-[\da-fA-F]{16})\)\s*$',line):
+                    count+=1
+            result['ios']=count
+        else:
+            result['ios']=None
+    return result
 
 
 def local_ports(raw):
@@ -75,7 +118,7 @@ def host_os():
     return {'darwin':'macOS','win32':'Windows','linux':'Linux'}.get(sys.platform,'unknown')
 
 
-def doctor(checkout, platforms, *, sdk=None, ports=None, backend=None):
+def doctor(checkout, platforms, *, sdk=None, ports=None, backend=None, devices=False):
     tools = {name: bool(shutil.which(name)) for name in ['git', 'node']}
     result = {'python': sys.version.split()[0], 'tools': tools, 'hostOS':host_os(),
               'platforms': list(platforms) if platforms else 'auto',
@@ -94,6 +137,8 @@ def doctor(checkout, platforms, *, sdk=None, ports=None, backend=None):
             pass
     if sdk or platforms and set(platforms) & {'a14', 'a16', 'android'}:
         result['android'] = android_tools(sdk)
+    if devices:
+        result['deviceCandidates']=device_candidates(platforms,sdk)
     if ports:
         result['localhost'] = local_ports(ports)
     return result

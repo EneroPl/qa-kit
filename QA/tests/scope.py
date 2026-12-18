@@ -26,6 +26,32 @@ def reject(fn,*args):
 with patch.object(diagnostics,'checkout_state',side_effect=AssertionError), \
      patch.object(diagnostics,'android_tools',side_effect=AssertionError):
     assert diagnostics.doctor(None,None)['planfix']=='отключён'
+
+with patch.object(diagnostics.subprocess,'check_output',side_effect=AssertionError):
+    assert diagnostics.doctor(None,['pc','backend'],devices=True)['deviceCandidates']=={}
+    assert 'deviceCandidates' not in diagnostics.doctor(None,['mobile'])
+adb=('List of devices attached\n'
+     'emulator-5554 device product:example\n'
+     'privateone unauthorized\nprivatetwo offline\n'
+     '127.0.0.1:5555 device product:sdk_x86\n'
+     'privateid device usb:1-2 product:example model:Example device:example\n')
+with patch.object(diagnostics.shutil,'which',side_effect=lambda tool:tool), \
+     patch.object(diagnostics.subprocess,'check_output',side_effect=[adb,'a'*40+'\n']) as call:
+    scan=diagnostics.doctor(None,['mobile'],devices=True)
+    assert scan['deviceCandidates']=={'android':1,'ios':1} and 'private' not in str(scan)
+    assert [c.args[0] for c in call.call_args_list]==[['adb','devices','-l'],['idevice_id','-l']]
+with patch.object(diagnostics.shutil,'which',return_value='adb'), \
+     patch.object(diagnostics.subprocess,'check_output',side_effect=[adb.split('privateid')[0],OSError()]):
+    assert diagnostics.device_candidates(['a14'])=={'android':0}
+    assert diagnostics.device_candidates(['android'])=={'android':None}
+with patch.object(diagnostics,'sys',SimpleNamespace(platform='darwin')), \
+     patch.object(diagnostics.shutil,'which',side_effect=lambda t:'xcrun' if t=='xcrun' else None), \
+     patch.object(diagnostics.subprocess,'check_output',return_value=(
+         '== Devices ==\nMac (00006000-0000000000000000)\n'
+         'Phone (18.0) (00008030-0000000000000000)\n== Devices Offline ==\n'
+         'Offline (18.0) (00008030-0000000000000000)\n== Simulators ==\n'
+         'Phone Simulator (18.0) (00008030-0000000000000000)\n')):
+    assert diagnostics.device_candidates(['ios'])=={'ios':1}
 with patch.object(diagnostics.shutil,'which',return_value='git'), \
      patch.object(diagnostics.subprocess,'check_output',return_value='# branch.oid abc1234\n# branch.head develop\n? local') as git, \
      patch.object(Path,'exists',return_value=True):
@@ -110,6 +136,69 @@ reject(md.verify_fix,fix)
 fix.update(conditionMet=True,expectedMet=True)
 reject(md.verify_fix,dict(fix,unstable=True,attempts=1))
 md.verify_fix(dict(fix,unstable=True,attempts=3))
+
+# A feature test retains the failure, fixes and evidence even after a green run.
+sample=(ROOT/'qa-acceptance/references/example.md').read_text('utf8').split('```json')[-1].split('```')[0]
+dev=json.loads(sample)
+dev.update(plan=[dict(row,expected='Цвет остаётся синим.')],verdict='ok')
+original=deepcopy(dev)
+checked=md.report(dev)
+bug=checked['issues'][0]
+assert bug['foundDuringDevelopment'] is True and bug['fixedDuringDevelopment'] is True
+assert bug['actual']==dev['issues'][0]['actual'] and len(bug['attachments'])==2
+assert dev==original and md.coverage(dev)['verdict']=='ok'
+assert 'исправлен при разработке' in md.fallback(checked,'offline')
+assert history.select({'items':[dict(bug,kind='bug')]},{'platform':'pc'})[0]['fixedDuringDevelopment']
+assert 'foundDuringDevelopment' not in normalized['issues'][0]
+ordinary=deepcopy(dev)
+del ordinary['featureDevelopment'],ordinary['verdict']
+original_issue=ordinary['issues'][0]
+del original_issue['foundDuringDevelopment'],original_issue['developmentFix']
+original_issue['attachments']=original_issue['attachments'][:1]
+sent=md.report(ordinary)
+assert sent['retests'][0]['status']=='Исправлен'
+assert sent['issues'][0]['attachments']==original_issue['attachments']
+assert not {'foundDuringDevelopment','fixedDuringDevelopment'} & sent['issues'][0].keys()
+reject(md.report,dict(dev,featureDevelopment=False))
+reject(md.report,dict(dev,issues=[dict(dev['issues'][0],fixedDuringDevelopment=True)]))
+reject(md.report,dict(dev,issues=[dict(dev['issues'][0],actual='')]))
+reject(md.report,dict(dev,retests=[dict(dev['retests'][0],expectedMet=False)]))
+reject(md.report,dict(dev,retests=[dict(dev['retests'][0],systemIndex=1)]))
+retest=dev['retests'][0]
+failure=dict(retest,status='Повторяется',note='Цвет снова серый')
+for change in (dict(retests=[]),dict(issues=[dict(dev['issues'][0],developmentFix='')]),
+               dict(retests=[retest,failure]),dict(retests=[dict(retest,status='Заблокирован')]),
+               dict(retests=[dict(retest,status='Частично исправлен')]),
+               dict(issues=[dict(dev['issues'][0],systems=[a, b])],retests=[])):
+    pending=dict(dev,**change)
+    assert md.coverage(pending)['verdict']=='other'
+    reject(md.report,pending)
+    assert not md.report(dict(pending,verdict='other'))['issues'][0]['fixedDuringDevelopment']
+regressed=deepcopy(dev)
+regressed['checks'][0]['cells']['pc']['status']='fail'
+assert md.coverage(regressed)['verdict']=='fix'
+assert not md.report(dict(regressed,verdict='fix'))['issues'][0]['fixedDuringDevelopment']
+recovered=md.report(dict(dev,retests=[failure,retest]))
+assert len(recovered['retests'])==2 and recovered['issues'][0]['fixedDuringDevelopment']
+mixed=dict(dev,issues=[*dev['issues'],dict(id='B2',title='Другой',actual='Ошибка')])
+reject(md.report,mixed)
+multi=deepcopy(dev)
+multi['issues'][0]['systems']=[a,b]
+multi['checks'][0]['cells']={'a14':pc,'a16':pc}
+multi['plan'][0]['platforms']=['a14','a16']
+multi['retests']=[dict(retest,platform='a14')]
+reject(md.report,multi)
+multi['retests'].append(dict(retest,platform='a16'))
+assert md.report(multi)['issues'][0]['fixedDuringDevelopment']
+two=deepcopy(dev)
+two['issues'][0]['systems'].append(dict(platform='pc',browser='Firefox'))
+reject(md.report,two)
+two['retests']=[dict(retest,systemIndex=i) for i in (0,1)]
+assert md.report(two)['issues'][0]['fixedDuringDevelopment']
+two['retests'].append(dict(failure,systemIndex=1))
+reject(md.report,two)
+assert 'fixedDuringDevelopment' not in md.report(dict(report,featureDevelopment=True))['issues'][0]
+print('OK: scoped device discovery, development findings, verified fixes, history, multi-device reopen')
 
 server=qa.platform_scope('backend')
 full=qa.platform_scope('pc,backend')

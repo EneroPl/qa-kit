@@ -205,13 +205,18 @@ def coverage(facts,platforms=None):
                  'Проверьте платформу и статус '+key)
             if p not in rows.get(key,[]):
                 gaps.append(f'{key}/{p} вне плана')
-    for bug in facts.get('issues',[]):
-        history.systems(bug,facts.get('configurations',{}),selected)
+    resolved=set()
+    for bug in index(facts.get('issues',[])).values():
+        systems=history.systems(bug,facts.get('configurations',{}),selected)['systems']
+        flags=development_flags(facts,bug,systems,checks)
+        if flags.get('fixedDuringDevelopment'):
+            resolved.add(bug['id'])
+            continue
         if not (bug.get('technical') or bug.get('incidental')):
             gaps.append(bug['id']+' основной баг')
     for item in facts.get('retests',[]):
         verify_fix(item)
-        if item.get('status')!='Исправлен':
+        if item.get('bug') not in resolved and item.get('status')!='Исправлен':
             gaps.append('не подтверждено исправление')
     if not counts['required']:
         gaps.append('нет применимых проверок')
@@ -227,6 +232,43 @@ def verify_fix(item):
         if item.get('unstable'):
             need(type(item.get('attempts')) is int and item['attempts']>1,
                  'Для нестабильного бага нужны повторные попытки и частота в наблюдении.')
+
+
+def development_flags(facts,bug,systems,checks):
+    """Only a fix in the feature task with a verified final result can close a finding."""
+    need('fixedDuringDevelopment' not in bug,'Статус исправления вычисляется по результатам ретеста.')
+    if 'foundDuringDevelopment' not in bug and 'developmentFix' not in bug:
+        return {}
+    need(facts.get('featureDevelopment') is True and bug.get('foundDuringDevelopment') is True,
+         'Укажите контекст реализации фичи и находку этого прогона.')
+    need(bug.get('id') and bug.get('criterion') in checks,'Укажите ID и проверку бага разработки.')
+    cells=checks[bug['criterion']]['cells']
+    flags=dict(foundDuringDevelopment=True,fixedDuringDevelopment=False)
+    fix=history.clean(bug.get('developmentFix',''))
+    if fix:
+        flags['developmentFix']=fix
+
+    # Android releases are distinct in the matrix even though systems uses "android".
+    latest={}
+    for row in rows(facts,'retests'):
+        if row.get('bug')!=bug['id']:
+            continue
+        verify_fix(row)
+        p=row.get('platform')
+        need(p in qa.PLATFORMS and row.get('status') in qa.STATUSES,'Сверьте платформу и статус ретеста.')
+        matches=[i for i,s in enumerate(systems) if s['platform']==history.platform(p)
+                 and (p not in history.ANDROID or s.get('osVersion','').split('.')[0]==history.ANDROID[p])]
+        if 'systemIndex' in row:
+            i=row['systemIndex']
+            need(type(i) is int and i in matches,'Проверьте systemIndex и платформу ретеста.')
+        else:
+            need(len(matches)==1,'Для ретеста укажите исходную конфигурацию бага через systemIndex.')
+            i=matches[0]
+        cell=cells.get(p,{})
+        passed=isinstance(cell,dict) and cell.get('status')=='pass' and has_text(cell.get('detail'))
+        latest[i]=row['status']=='Исправлен' and passed
+    flags['fixedDuringDevelopment']=bool(fix) and len(latest)==len(systems) and all(latest.values())
+    return flags
 
 
 DEVICES={'all','app','web','android','ios','pc'}
@@ -295,7 +337,7 @@ def report(payload,platforms=None):
             cells[p]=fields(cell,('status','detail','method'))
         checks.append(check)
     need(checks,'Нужна хотя бы одна проверка.')
-    criteria=set(seen)
+    criteria={c['id']:c for c in checks}
     targets=set()
     for group,prefix in [('issues','B'),('questions','Q')]:
         output=result[group]=[]
@@ -323,6 +365,12 @@ def report(payload,platforms=None):
             if group=='issues':
                 need(item.get('actual') or item.get('summary') or any(
                      part.get('actual') for part in item.get('variants',{}).values()),'Нужен факт или описание бага.')
+                flags=development_flags(facts,src,item['systems'],criteria)
+                if flags:
+                    item.update(flags)
+                    status=('Найден и исправлен при разработке фичи.' if flags['fixedDuringDevelopment']
+                            else 'Найден при разработке фичи. Исправление не подтверждено полностью.')
+                    item['summary']='\n'.join(filter(None,(status,item.get('summary'),flags.get('developmentFix'))))
             for a in rows(src,'attachments'):
                 attachment=fields(a,('file','label','device'))
                 need(FILE.fullmatch(attachment.get('file','')) and attachment.setdefault('device','all') in DEVICES,

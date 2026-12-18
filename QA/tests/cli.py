@@ -54,6 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for old in ('init','save','build','cycle','checkpoint','bank','assign','run','plan','record','import-retest','add'):
         assert invoke(old,'--task','901').returncode
     assert json.loads(invoke('doctor','--no-planfix','--platforms','pc').stdout)['platforms']==['pc']
+    assert json.loads(invoke('doctor','--devices','--platforms','pc,backend').stdout)['deviceCandidates']=={}
     assert invoke('doctor','--checkout',str(home),'--expected-branch','develop').returncode
     assert invoke('doctor','--checkout',str(home),'--expected-sha','19ac310').returncode
     with tempfile.TemporaryDirectory() as backend:

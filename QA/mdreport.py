@@ -304,6 +304,10 @@ def report(payload,platforms=None):
             key=identity(src,prefix,i)
             if group=='issues':
                 item=fields(src,('title','summary','criterion','priority','severity',*DETAILS))
+                if src.get('planfixId') is not None:
+                    number=str(src['planfixId'])
+                    need(re.fullmatch(TASK,number),'Проверьте номер бага Planfix.')
+                    item['planfixId']=number
                 need(item.get('title') and len(item['title'])<=500 and
                      (not item.get('criterion') or item['criterion'] in criteria),'Проверьте название и criterion бага.')
                 item.update(history.systems(src,facts.get('configurations',{}),scope))

@@ -78,6 +78,12 @@ class Bot(BaseHTTPRequestHandler):
         s.calls.append(self.path)
         if self.headers.get('Authorization')!='Bearer '+s.token:
             return self.answer(401,{})
+        if self.path=='/api/requests/unreported?limit=2&after=901':
+            entry=dict(bug='904',task='901',release='800',revision=s.id,title='Bug: date',
+                       description='Example\npassword: test\nSecond',extra='not part of the contract')
+            return self.answer(200,dict(total=1,items=[entry],next=None))
+        if self.path==s.base+'/items/PF-904':
+            return self.answer(200,dict(id='PF-904',planfixId='904',kind='bug',summary='Date'))
         if self.path.startswith('/api/requests/'):
             key=self.path.split('/')[-1]
             return self.answer(200,{'id':s.id}) if key in s.saved and s.receipts else self.answer(404,{})
@@ -101,6 +107,13 @@ class Bot(BaseHTTPRequestHandler):
             return self.answer(200,{'token':s.token})
         if auth!='Bearer '+s.token:
             return self.answer(401,{})
+        if self.path=='/api/requests/unreported':
+            card=json.loads(raw)
+            if card['bug']=='905':
+                return self.answer(409,{})
+            if card['summary']=='Date':
+                return self.answer(503,{})
+            return self.answer(200,dict(id=s.id,bug=card['bug'],task='901',release='800'))
         if self.path==s.base+'/open':
             return self.answer(200,{'url':s.link})
         if self.path!='/api/reports':
@@ -190,11 +203,30 @@ def exercise():
         hidden.assert_called_once_with('\n'+hub.PAIR_READY+'\n')
         assert json.loads(output.getvalue())=={'paired':True}
     assert old!=s.token
+    page=run_cli(['missing','--limit','2','--after','901'])[0]
+    assert page==dict(total=1,next=None,items=[dict(bug='904',revision=s.id,task='901',release='800',
+                                                   title='Bug: date',description='Example\nSecond')])
+    reject(c.request,'GET',hub.MISSING+'?limit=2&secret=1')
+    reject(c.request,'POST',hub.MISSING+'?limit=2')
+    card=dict(bug='904',revision=s.id,summary='Line break')
+    start=len(s.calls)
+    assert run_cli(['backfill'],hub.packed(card))[2]
+    for extra in (dict(systems=[]),dict(task='999'),dict(environment='stage'),dict(actual='password: q'),
+                  dict(steps=['']),dict(revision='bad')):
+        reject(hub.backfill,c,[card,dict(card,bug='905',**extra)])
+    assert len(s.calls)==start
+    reply=run_cli(['backfill','--approve'],hub.packed([card,dict(card,bug='905')]))[0]
+    assert reply==dict(results=[dict(bug='904',id=s.id,saved=True),dict(bug='905',saved=False,status=409)],remaining=0)
+    assert hub.backfill(c,dict(card,summary='Date'))['results'][0]['saved'] is True
+    assert hub.backfill(c,dict(card,summary='Date',expected='Other'))['results'][0]['saved'] is None
+    assert s.calls.count(hub.MISSING)==4
     with patch.object(hub,'credential',return_value=old):
         assert '401' in reject(hub.receipt,c,'a'*12)
     s.link=s.url+'/open#'+secrets.token_urlsafe(24)
+    example['issues'][0]['planfixId']=904
     with patch.object(hub,'open_browser') as browser:
         result=send(example)
+        assert s.row['planfixId']=='904'
         assert result==dict(saved=True,id=s.id,opened=True)
         browser.assert_called_once_with(s.link)
         assert s.link not in str(result) and s.token not in str(result)

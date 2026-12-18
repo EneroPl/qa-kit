@@ -29,6 +29,9 @@ PAIR=('Отправьте /start в личке @qa_yg_hub_bot и пришлит�
 PAIR_READY='QA_KIT_PAIR_READY'
 ID=r'[a-f0-9]{32}'
 KEY=r'[A-Za-z0-9_-]{12,100}'
+MISSING='/api/requests/unreported'
+NUMBER=r'[1-9][0-9]{0,9}'
+QUEUE=re.compile(re.escape(MISSING)+r'\?limit=(?:[1-9]|10)(?:&after='+NUMBER+r')?')
 MEDIA=r'[a-f0-9]{64}\.(?:png|jpg|gif|webp|mp4|webm)'
 ROUTES=re.compile(r'/api/(?:requests/'+KEY+r'|reports/'+ID+r'/(?:items/'+md.KEY+r'|media/'+MEDIA+r'|report\.md|report\.json|templates\.json))')
 FORM_LIMIT=64*1024**2
@@ -154,8 +157,8 @@ class Client:
     def request(self,method,path,data=None,*,mime='application/json',key=None,limit=4*md.LIMIT):
         pairing=path=='/api/pair'
         publishing=path=='/api/reports'
-        need((method=='GET' and ROUTES.fullmatch(path)) or
-             (method=='POST' and (pairing or publishing or re.fullmatch('/api/reports/'+ID+'/open',path))),
+        need((method=='GET' and (ROUTES.fullmatch(path) or QUEUE.fullmatch(path))) or
+             (method=='POST' and (pairing or publishing or path==MISSING or re.fullmatch('/api/reports/'+ID+'/open',path))),
              'Недопустимая команда QA Bot.')
         headers={'Accept':'application/json'}
         if not pairing:
@@ -440,6 +443,74 @@ def document(client,identifier,name):
     return value
 
 
+def missing(client,limit,after):
+    path=MISSING+'?limit='+str(limit)+('&after='+after if after is not None else '')
+    data=client.request('GET',path)
+    error='Проверьте ответ очереди QA Bot.'
+    need(isinstance(data,dict) and type(data.get('total')) is int and isinstance(data.get('items'),list)
+         and len(data['items'])<=min(limit,data['total']),error)
+    items=[]
+    last=int(after or 0)
+    for row in data['items']:
+        need(isinstance(row,dict) and all(isinstance(row.get(k),str) and re.fullmatch(NUMBER,row[k])
+             for k in ('bug','task','release')) and int(row['bug'])>last
+             and isinstance(row.get('revision'),str) and re.fullmatch(ID,row['revision']),error)
+        last=int(row['bug'])
+        item={key:row[key] for key in ('bug','task','release','revision')}
+        for key in ('title','description'):
+            text=row.get(key)
+            need(isinstance(text,str) and len(text)<=20000,error)
+            item[key]='\n'.join(line for line in text.splitlines() if not history.SENSITIVE.search(line))
+        items.append(item)
+    cursor=data.get('next')
+    need(cursor is None or (items and cursor==items[-1]['bug']),error)
+    return dict(total=data['total'],items=items,next=cursor)
+
+
+def backfill(client,payload):
+    rows=payload if isinstance(payload,list) else [payload]
+    need(1<=len(rows)<=10,'Передайте от 1 до 10 описаний.')
+    seen=set()
+    for row in rows:
+        need(isinstance(row,dict) and {'bug','revision','summary'}<=row.keys()
+             and row.keys()<={'bug','revision','summary','steps','expected','actual'}
+             and isinstance(row['bug'],str) and re.fullmatch(NUMBER,row['bug'])
+             and isinstance(row['revision'],str) and re.fullmatch(ID,row['revision'])
+             and row['bug'] not in seen,'Проверьте номер, редакцию и поля описания.')
+        seen.add(row['bug'])
+        steps=row.get('steps',[])
+        need(isinstance(steps,list) and ('steps' not in row or 1<=len(steps)<=50),'Проверьте шаги.')
+        for value in steps+[row[k] for k in ('summary','expected','actual') if k in row]:
+            need(history.clean(value) and len(value)<=8000,'Проверьте факты бага.')
+        need(len(packed(row))<=65536,'Слишком большое описание.')
+    results=[]
+    for row in rows:
+        bug,revision=row['bug'],row['revision']
+        try:
+            receipt=client.request('POST',MISSING,packed(row))
+            if not isinstance(receipt,dict) or receipt.get('id')!=revision or receipt.get('bug')!=bug:
+                raise Uncertain('Не подтверждено сохранение.')
+            results.append(dict(bug=bug,id=revision,saved=True))
+        except HTTPError as exc:
+            results.append(dict(bug=bug,saved=False,status=exc.status))
+            if exc.status not in (409,413,422):
+                break
+        except Uncertain:
+            # A concurrent writer may have won. Compare the stored facts, not just the ID.
+            try:
+                card=item(client,revision,'PF-'+bug)
+                same=card.get('planfixId')==bug and all(card.get(k)==row.get(k) for k in ('summary','steps','expected','actual'))
+            except qa.Problem:
+                same=False
+            results.append(dict(bug=bug,id=revision,saved=True) if same else dict(bug=bug,saved=None))
+            if not same:
+                break
+        except Offline as exc:
+            results.append(dict(bug=bug,saved=False,reason=str(exc)))
+            break
+    return dict(results=results,remaining=len(rows)-len(results))
+
+
 def main(args):
     if args[:1]==['pair']:
         need(all(value in ('--stdin','--replace','-h','--help') for value in args[1:]),
@@ -447,6 +518,11 @@ def main(args):
     parser=argparse.ArgumentParser(prog='qa.py bot',description='QA Bot. Отправка только с явным согласием.')
     commands=parser.add_subparsers(dest='action',required=True)
     commands.add_parser('init',help='Проверить наличие локальной привязки без сети')
+    missing_cmd=commands.add_parser('missing',help='Баги рабочих релизов без отчёта из снимков QA Bot')
+    missing_cmd.add_argument('--limit',type=int,choices=range(1,11),default=5)
+    missing_cmd.add_argument('--after')
+    fill=commands.add_parser('backfill',help='Сохранить описания без проведения теста из JSON в stdin')
+    fill.add_argument('--approve',action='store_true')
     pairing=commands.add_parser('pair',help='Подключить QA Kit кодом из лички @qa_yg_hub_bot')
     pairing.add_argument('--stdin',action='store_true',help='Получить код из stdin без окна и без эха в терминале')
     pairing.add_argument('--replace',action='store_true',help='Заменить существующую привязку при вводе из stdin')
@@ -469,6 +545,13 @@ def main(args):
         if action=='document':
             cmd.add_argument('name',choices=('report.json','templates.json','report.md'))
     a=parser.parse_args(args)
+    if a.action=='missing':
+        print(qa.inline(missing(Client(),a.limit,a.after)))
+        return
+    if a.action=='backfill':
+        need(a.approve,'Без разрешения описания не отправляются.')
+        print(qa.inline(backfill(Client(),read_input(sys.stdin.buffer,False)[0])))
+        return
     if a.action=='clear':
         print(qa.inline(clear(a.handle)))
         return

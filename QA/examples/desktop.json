@@ -4,12 +4,15 @@
   "title": "Переименование проекта",
   "branch": "develop",
   "context": "Редактор меняет только название. Выбранный цвет должен остаться прежним.",
-  "recap": {"decision": "Нужна доработка. После сохранения сбрасывается цвет."},
+  "mode": "full", "frontend": "demo 41", "backend": "demo API 2",
+  "plan": [{"id":"C-01","platforms":["pc","a14","ios"],"role":"Редактор",
+            "precondition":"Выбран синий цвет","expected":"У проекта новое имя и прежний цвет."}],
   "checks": [{
     "id": "C-01", "name": "Сохранение цвета", "role": "Редактор",
     "precondition": "Выбран синий цвет", "actions": ["Сменить имя", "Сохранить и открыть повторно"],
     "expected": "У проекта новое имя и прежний цвет.",
-    "cells": {"pc":{"status":"fail","detail":"Цвет серый"},"a14":{"status":"fail","detail":"Цвет серый"},"ios":"blocked"}
+    "cells": {"pc":{"status":"fail","detail":"Цвет серый"},"a14":{"status":"fail","detail":"Цвет серый"},
+              "ios":{"status":"blocked","detail":"Нет доступа к сборке."}}
   }],
   "issues": [{
     "id":"B-01", "criterion":"C-01", "title":"После изменения имени сбрасывается цвет",

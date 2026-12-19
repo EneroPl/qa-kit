@@ -57,22 +57,38 @@ def ios_assignment(data,platforms,*,partial=False):
     for key,label in [('environment','Условия проверки'),('limitations','Ограничения прогона')]:
         if data.get(key):
             lines.extend([f'**{label}** — {handoff_text(data[key])}',''])
-    groups={}
-    seen={}
-    for bug in data['bugs']:
+    # Chronological observations of one task/bug/configuration supersede each other.
+    latest={}
+    active={'fail','Повторяется','Повторно открыт','Частично исправлен'}
+    for bug in rows(data,'bugs'):
         p=bug.get('platform')
         need(p in qa.PLATFORMS,'Проверьте платформу наблюдения.')
         if p not in qa.ANDROID or p not in platforms or bug.get('technical') is True:
             continue
-        status=bug.get('status')
+        status=history.clean(bug.get('status'))
         need(status in STATES or status in qa.STATUSES,'Проверьте статус наблюдения Android.')
-        if status not in ('fail','Повторяется','Повторно открыт','Частично исправлен'):
-            continue
         if bug.get('iosChecked') is True:
             need(partial,'Результат iOS указан для прогона без iOS. Сверьте охват.')
-            continue
+        number=bug.get('task',task)
+        need(number is None or re.fullmatch(TASK,str(number)),'Проверьте номер задачи наблюдения.')
+        need(task is None or str(task)==str(number),'Для нескольких задач опустите общий номер задачи.')
         key=bug.get('id')
         need(isinstance(key,str) and re.fullmatch(KEY,key),'Нужен ID проверяемого бага.')
+        config=bug.get('systemIndex',0)
+        need(type(config) is int and 0<=config<300,'Проверьте systemIndex наблюдения.')
+        identity=(str(number or ''),key,p,config)
+        prior=latest.get(identity)
+        if prior and prior[0]==status and prior[1]!=bug and status in active:
+            need('systemIndex' in bug or prior[1].get('build')!=bug.get('build'),
+                 'У одного ID разные наблюдения. Различайте сборки и конфигурации.')
+        latest[identity]=(status,bug)
+
+    groups={}
+    for (number,key,p,_),(status,bug) in latest.items():
+        if status not in active or bug.get('iosChecked') is True:
+            continue
+        if number and task is None:
+            key=f'№{number} · {key}'
         name=handoff_text(bug.get('title'))
         steps=bug.get('steps')
         need(isinstance(steps,list) and steps,'Для каждого бага нужны шаги проверки на iOS.')
@@ -87,7 +103,7 @@ def ios_assignment(data,platforms,*,partial=False):
             variant.extend(['**Частота на Android** — '+handoff_text(bug['reproduced']),''])
         body='\n'.join(variant)
         old_name,variants=groups.setdefault(key,(name,{}))
-        need(old_name==name and seen.setdefault((key,p),body)==body,
+        need(old_name==name,
              'У одного ID разные наблюдения. Сверьте название и результаты по платформам.')
         variants.setdefault(body,set()).add(p)
 
@@ -128,27 +144,50 @@ def has_text(value):
 SERVER_METHODS={'api':'API','integration':'Интеграционный тест','service':'Сервис','job':'Фоновая задача'}
 
 
+def matrix(checks):
+    """Use the same cells for coverage, retest evidence and transmission."""
+    result={}
+    for check in checks:
+        key=check.get('id')
+        need(isinstance(key,str) and re.fullmatch(KEY,key) and key not in result,
+             'Проверьте ID и повторы проверок.')
+        raw=check.get('cells',{})
+        need(isinstance(raw,dict),'Проверьте cells '+key)
+        cells={}
+        for p,v in raw.items():
+            need(p in qa.PLATFORMS,'Сверьте платформу '+key)
+            cell=fields({'status':v} if isinstance(v,str) else v,('status','detail','method'))
+            need(cell.get('status') in STATES,f'Проверьте статус {key}/{p}.')
+            cells[p]=cell
+        result[key]=dict(check,cells=cells)
+    return result
+
+
 def coverage(facts,platforms=None):
     """Compare an independently chosen scope with this run. No Markdown or I/O."""
-    def index(rows):
-        result={}
-        for row in rows:
-            key=row['id']
-            need(re.fullmatch(KEY,key) and key not in result,'Проверьте ID и повторы в плане и результатах')
-            result[key]=row
-        return result
+    return evaluate(facts,platforms,matrix(rows(facts,'checks')))[0]
 
-    plan=index(facts.get('plan',[]))
-    checks=index(facts.get('checks',[]))
+
+def evaluate(facts,platforms,checks):
+    need(facts.get('mode','full') in ('full','quick','bug','regression'),'Проверьте mode прогона.')
+    plan={}
+    for item in rows(facts,'plan'):
+        key=item.get('id')
+        need(isinstance(key,str) and re.fullmatch(KEY,key) and key not in plan,
+             'Проверьте ID и повторы в плане.')
+        plan[key]=item
     explicit=facts.get('platforms',[])
     need(isinstance(explicit,(list,dict)) and len(set(explicit))==len(explicit)
          and set(explicit)<=set(platforms or qa.PLATFORMS),'Проверьте охват платформ')
-    selected=list(platforms or explicit)
+    selected=list(platforms or (sorted(explicit) if isinstance(explicit,dict) else explicit))
     gaps=[]
+    if facts.get('mode','full')!='full':
+        gaps.append('проверка ограничена заданными сценариями')
     counts={'required':0,'passed':0,'failed':0,'na':0}
     if not plan:
         gaps.append('нет предварительного плана')
-    rows={}
+    planned={}
+    verified=set()
     server_seen=flow_seen=False
     for key,item in plan.items():
         clients=item.get('platforms',selected)
@@ -157,11 +196,14 @@ def coverage(facts,platforms=None):
         excluded=item.get('na',{})
         need(isinstance(excluded,dict) and set(excluded)<=set(clients)
              and all(has_text(v) for v in excluded.values()),'Обоснуйте неприменимость '+key)
-        rows[key]=clients
+        planned[key]=clients
         check=checks.get(key,{})
+        mismatch=False
         for name in ('role','precondition','expected','risk'):
-            if name in item and check.get(name,item[name])!=item[name]:
+            if name in item and (check.get(name,item[name])!=item[name] or
+                                 name in ('role','precondition') and not has_text(check.get(name))):
                 gaps.append(key+' '+name)
+                mismatch=True
         if not has_text(item.get('expected')):
             gaps.append(key+' ожидание')
         for p in clients:
@@ -171,6 +213,8 @@ def coverage(facts,platforms=None):
                 counts['na']+=1
                 continue
             counts['required']+=1
+            if mismatch:
+                continue
             if not has_text(cell.get('detail')):
                 gaps.append(f'{key}/{p} {status} без наблюдения')
             elif status in ('pass','fail'):
@@ -182,9 +226,11 @@ def coverage(facts,platforms=None):
                 elif cell.get('method')=='e2e':
                     flow_seen=True
                 counts['failed' if status=='fail' else 'passed']+=1
+                if status=='pass':
+                    verified.add((key,p))
             else:
                 gaps.append(f'{key}/{p} {status}')
-    scope=set(selected) or {p for clients in rows.values() for p in clients}
+    scope=set(selected) or {p for clients in planned.values() for p in clients}
     if scope!={'backend'} and not has_text(facts.get('frontend')):
         gaps.append('frontend')
     if not has_text(facts.get('backend')):
@@ -195,80 +241,124 @@ def coverage(facts,platforms=None):
         if scope-{'backend'} and not flow_seen:
             gaps.append('нет сквозной проверки из клиента (method=e2e)')
     for p in selected:
-        if not any(p in clients for clients in rows.values()):
+        if not any(p in clients for clients in planned.values()):
             gaps.append(p+' вне плана')
     for key,check in checks.items():
         if key not in plan and not check['cells']:
             gaps.append(key+' вне плана')
-        for p,cell in check['cells'].items():
-            need(p in qa.PLATFORMS and cell['status'] in STATES and (not selected or p in selected),
-                 'Проверьте платформу и статус '+key)
-            if p not in rows.get(key,[]):
+        for p in sorted(check['cells']):
+            need(not selected or p in selected,'Проверьте охват '+key+'/'+p)
+            if p not in planned.get(key,[]):
                 gaps.append(f'{key}/{p} вне плана')
-    resolved=set()
-    for bug in index(facts.get('issues',[])).values():
-        systems=history.systems(bug,facts.get('configurations',{}),selected)['systems']
-        flags=development_flags(facts,bug,systems,checks)
-        if flags.get('fixedDuringDevelopment'):
-            resolved.add(bug['id'])
-            continue
-        if not (bug.get('technical') or bug.get('incidental')):
-            gaps.append(bug['id']+' основной баг')
-    for item in facts.get('retests',[]):
-        verify_fix(item)
-        if item.get('bug') not in resolved and item.get('status')!='Исправлен':
-            gaps.append('не подтверждено исправление')
+    issues,entries,open_bugs=assess_issues(facts,checks,selected,verified if plan else None)
+    gaps.extend(key+' основной баг' for key in open_bugs)
     if not counts['required']:
         gaps.append('нет применимых проверок')
     verdict='fix' if counts['failed'] else 'other' if gaps else 'ok'
-    return dict(verdict=verdict,**counts,gaps=gaps)
+    return dict(verdict=verdict,**counts,gaps=gaps),issues,entries
 
 
 def verify_fix(item):
-    if item.get('status')=='Исправлен':
+    status=history.clean(item.get('status'))
+    need(status in qa.STATUSES,'Сверьте статус ретеста.')
+    if status=='Исправлен':
         need(item.get('conditionMet') is True and item.get('expectedMet') is True
              and has_text(item.get('build')) and has_text(item.get('note')),
              'Для исправления подтвердите исходное условие и ожидаемый результат на указанной сборке.')
         if item.get('unstable'):
             need(type(item.get('attempts')) is int and item['attempts']>1,
                  'Для нестабильного бага нужны повторные попытки и частота в наблюдении.')
+    return status
 
 
-def development_flags(facts,bug,systems,checks):
-    """Only a fix in the feature task with a verified final result can close a finding."""
-    need('fixedDuringDevelopment' not in bug,'Статус исправления вычисляется по результатам ретеста.')
-    if 'foundDuringDevelopment' not in bug and 'developmentFix' not in bug:
-        return {}
-    need(facts.get('featureDevelopment') is True and bug.get('foundDuringDevelopment') is True,
-         'Укажите контекст реализации фичи и находку этого прогона.')
-    need(bug.get('id') and bug.get('criterion') in checks,'Укажите ID и проверку бага разработки.')
-    cells=checks[bug['criterion']]['cells']
-    flags=dict(foundDuringDevelopment=True,fixedDuringDevelopment=False)
-    fix=history.clean(bug.get('developmentFix',''))
-    if fix:
-        flags['developmentFix']=fix
-
-    # Android releases are distinct in the matrix even though systems uses "android".
+def assess_issues(facts,checks,scope,verified):
+    """Bind observations to immutable, per-issue configurations in input order."""
+    issues={}
     latest={}
+    entries=[]
+    bugs=rows(facts,'issues')
+    for i,bug in enumerate(bugs):
+        key=bug.get('id',f'B-{i+1:02d}')
+        need(isinstance(key,str) and re.fullmatch(KEY,key) and key not in issues,'Сверьте ID багов.')
+        need(not (bug.get('technical') or bug.get('incidental')),
+             key+' — вынесите техническое или попутное замечание в context, за пределы issues.')
+        need(bug.get('criterion') is None or isinstance(bug['criterion'],str),'Сверьте criterion '+key)
+        need('fixedDuringDevelopment' not in bug,'Статус исправления вычисляется по результатам ретеста.')
+        info=history.systems(bug,facts.get('configurations',{}),scope)
+        if 'foundDuringDevelopment' in bug or 'developmentFix' in bug:
+            need(facts.get('featureDevelopment') is True and bug.get('foundDuringDevelopment') is True,
+                 'Укажите контекст реализации фичи и находку этого прогона.')
+            need(bug.get('id') and bug.get('criterion') in checks,'Укажите ID и проверку бага разработки.')
+            info['foundDuringDevelopment']=True
+            fix=history.clean(bug.get('developmentFix',''))
+            if fix:
+                info['developmentFix']=fix
+        issues[key]=info
+        latest[key]={}
     for row in rows(facts,'retests'):
-        if row.get('bug')!=bug['id']:
-            continue
-        verify_fix(row)
-        p=row.get('platform')
-        need(p in qa.PLATFORMS and row.get('status') in qa.STATUSES,'Сверьте платформу и статус ретеста.')
-        matches=[i for i,s in enumerate(systems) if s['platform']==history.platform(p)
+        entry=fields(row,('bug','platform','note','time','build'))
+        key=entry.get('bug')
+        p=entry.get('platform')
+        need(key in issues and p in qa.PLATFORMS and (not scope or p in scope),
+             'Ретест возможен только по выбранному багу в пределах охвата.')
+        entry['status']=verify_fix(row)
+        info=issues[key]
+        matches=[i for i,s in enumerate(info['systems']) if s['platform']==history.platform(p)
                  and (p not in history.ANDROID or s.get('osVersion','').split('.')[0]==history.ANDROID[p])]
         if 'systemIndex' in row:
             i=row['systemIndex']
-            need(type(i) is int and i in matches,'Проверьте systemIndex и платформу ретеста.')
+            need(type(i) is int and i in matches,'Проверьте systemIndex и платформу ретеста '+key)
         else:
-            need(len(matches)==1,'Для ретеста укажите исходную конфигурацию бага через systemIndex.')
-            i=matches[0]
-        cell=cells.get(p,{})
-        passed=isinstance(cell,dict) and cell.get('status')=='pass' and has_text(cell.get('detail'))
-        latest[i]=row['status']=='Исправлен' and passed
-    flags['fixedDuringDevelopment']=bool(fix) and len(latest)==len(systems) and all(latest.values())
-    return flags
+            need(len(matches)<=1,'Укажите исходную конфигурацию через systemIndex для '+key)
+            i=matches[0] if matches else None
+        if i is not None:
+            entry['systemIndex']=i
+        else:
+            # A new client or a legacy bug without a system is not evidence for an original one.
+            need(not info.get('foundDuringDevelopment'),'Сверьте исходную конфигурацию '+key)
+        latest[key][i if i is not None else p]=entry
+        entries.append(entry)
+
+    pending=[]
+    for bug,(key,info) in zip(bugs,issues.items()):
+        cells=checks.get(bug.get('criterion'),{}).get('cells',{})
+        observations=latest[key]
+        resolved=all(i in observations for i in range(len(info['systems'])))
+        for entry in observations.values():
+            cell=cells.get(entry['platform'],{})
+            if verified is not None and (bug.get('criterion'),entry['platform']) not in verified:
+                resolved=False
+            if entry['status']!='Исправлен' or cell.get('status')!='pass' or not has_text(cell.get('detail')):
+                resolved=False
+        if info.get('foundDuringDevelopment'):
+            resolved=resolved and bool(info.get('developmentFix'))
+            info['fixedDuringDevelopment']=resolved
+        if not resolved:
+            pending.append(key)
+    return issues,entries,pending
+
+
+def decision(facts,review,checks):
+    """Only a complete acceptance run may produce a task-level decision."""
+    mode=facts.get('mode','full' if 'plan' in facts or 'verdict' in facts else 'quick')
+    labels={'quick':'Быстрая проверка','bug':'Проверка бага','regression':'Регресс'}
+    claimed=facts.get('verdict')
+    if mode=='full':
+        verdict=review['verdict']
+        failed=[f'{c["id"]}/{p}' for c in checks for p,v in sorted(c['cells'].items()) if v['status']=='fail']
+        reasons=failed+review['gaps']
+        need(claimed is None or claimed==verdict,
+             f'Вердикт расходится с проверкой ({verdict}). Сверьте coverage. '+', '.join(reasons[:6]))
+        title={'ok':'Задача принята.','fix':'Нужна доработка.','other':'Приёмка остаётся открытой.'}[verdict]
+        if verdict=='ok':
+            return title+f' Пройдено {review["passed"]} из {review["required"]} обязательных проверок.'
+        return title+' '+' · '.join(reasons[:6])
+    need(claimed is None,'Для частичного прогона не указывайте вердикт всей задачи.')
+    cells=[cell for c in checks for cell in c['cells'].values()]
+    passed=sum(c['status']=='pass' and has_text(c.get('detail')) for c in cells)
+    failed=sum(c['status']=='fail' and has_text(c.get('detail')) for c in cells)
+    return (labels[mode]+f'. Пройдено {passed}, с ошибкой {failed}, остальные {len(cells)-passed-failed}. '
+            'Оценка только в пределах прогона.')
 
 
 DEVICES={'all','app','web','android','ios','pc'}
@@ -312,10 +402,10 @@ def report(payload,platforms=None):
             need(len(set(supplied))==1 and re.fullmatch(pattern,supplied[0]),'Проверьте номер задачи и релиз.')
             result[key]=supplied[0]
     need(result.get('task') or result.get('title'),'Укажите ID основной задачи или точное название.')
-    decision=facts.get('recap',{}).get('decision') or facts.get('decision') or facts.get('summary')
-    if decision:
-        result['recap']=dict(decision=history.clean(decision))
-    scope=platforms or facts.get('platforms')
+    recap=facts.get('recap',{})
+    need(isinstance(recap,dict),'Проверьте recap.')
+    # Free text is never an authoritative decision. Keep explanations separate.
+    note=history.clean(recap.get('note',''))
     seen=set()
     def identity(obj,prefix,index):
         key=obj.get('id',f'{prefix}-{index+1:02d}')
@@ -323,22 +413,21 @@ def report(payload,platforms=None):
         seen.add(key)
         return key
 
+    raw=rows(facts,'checks')
+    need(raw,'Нужна хотя бы одна проверка.')
+    if 'plan' in facts or facts.get('mode')=='full':
+        need(all(c.get('id') for c in raw),'Для сверки с планом укажите исходные ID проверок.')
+    checked=matrix([dict(c,id=identity(c,'C',i)) for i,c in enumerate(raw)])
     checks=result['checks']=[]
-    for i,c in enumerate(rows(facts,'checks')):
+    for c in checked.values():
         need(not c.get('attachments') and not c.get('media'),'Вложения допустимы у бага или вопроса.')
         check=fields(c,('name','actions','expected','role','precondition'))
-        check['id']=identity(c,'C',i)
-        need(check.get('name') and len(check['name'])<=500 and c.get('cells'),'Укажите имя проверки и результаты.')
-        cells=check['cells']={}
-        for p,v in c['cells'].items():
-            cell={'status':v} if isinstance(v,str) else v
-            need(p in qa.PLATFORMS and (not scope or p in scope) and cell['status'] in STATES,
-                 'Проверьте платформу, статус и охват.')
-            cells[p]=fields(cell,('status','detail','method'))
-        checks.append(check)
-    need(checks,'Нужна хотя бы одна проверка.')
-    criteria={c['id']:c for c in checks}
-    targets=set()
+        need(check.get('name') and len(check['name'])<=500 and c['cells'],'Укажите имя проверки и результаты.')
+        checks.append(dict(check,id=c['id'],cells=c['cells']))
+    review,issues,result['retests']=evaluate(facts,platforms,checked)
+    result['recap']=dict(decision=decision(facts,review,checks))
+    if note:
+        result['context']='\n'.join(filter(None,(result.get('context'),'Пояснение к проверке — '+note)))
     for group,prefix in [('issues','B'),('questions','Q')]:
         output=result[group]=[]
         for i,src in enumerate(rows(facts,group)):
@@ -351,9 +440,8 @@ def report(payload,platforms=None):
                     need(re.fullmatch(TASK,number),'Проверьте номер бага Planfix.')
                     item['planfixId']=number
                 need(item.get('title') and len(item['title'])<=500 and
-                     (not item.get('criterion') or item['criterion'] in criteria),'Проверьте название и criterion бага.')
-                item.update(history.systems(src,facts.get('configurations',{}),scope))
-                targets.add(key)
+                     (not item.get('criterion') or item['criterion'] in checked),'Проверьте название и criterion бага.')
+                item.update(issues[key])
             else:
                 item=fields(src,('text','reason','to'))
                 need(item.get('text') and len(item['text'])<=1200 and item.get('to') in ('design','developer'),
@@ -365,28 +453,16 @@ def report(payload,platforms=None):
             if group=='issues':
                 need(item.get('actual') or item.get('summary') or any(
                      part.get('actual') for part in item.get('variants',{}).values()),'Нужен факт или описание бага.')
-                flags=development_flags(facts,src,item['systems'],criteria)
-                if flags:
-                    item.update(flags)
-                    status=('Найден и исправлен при разработке фичи.' if flags['fixedDuringDevelopment']
+                if item.get('foundDuringDevelopment'):
+                    status=('Найден и исправлен при разработке фичи.' if item['fixedDuringDevelopment']
                             else 'Найден при разработке фичи. Исправление не подтверждено полностью.')
-                    item['summary']='\n'.join(filter(None,(status,item.get('summary'),flags.get('developmentFix'))))
+                    item['summary']='\n'.join(filter(None,(status,item.get('summary'),item.get('developmentFix'))))
             for a in rows(src,'attachments'):
                 attachment=fields(a,('file','label','device'))
                 need(FILE.fullmatch(attachment.get('file','')) and attachment.setdefault('device','all') in DEVICES,
                      'Проверьте имя и устройство вложения.')
                 item.setdefault('attachments',[]).append(attachment)
             output.append(item)
-    result['retests']=[]
-    for row in rows(facts,'retests'):
-        entry=fields(row,('bug','platform','status','note','time','build'))
-        need(entry.get('bug') in targets and entry.get('platform') in qa.PLATFORMS and
-             entry.get('status') and (not scope or entry['platform'] in scope),'Ретест возможен только по выбранному багу.')
-        verify_fix(row)
-        result['retests'].append(entry)
-    if facts.get('verdict')=='ok':
-        review=coverage(dict(facts,checks=checks),platforms)
-        need(review['verdict']=='ok','Приёмка не подтверждена. Сверьте план и факты через coverage.')
     return result
 
 
@@ -424,5 +500,8 @@ def fallback(data,reason):
             add('Вложение не встроено',' · '.join(filter(None,(a['file'],a['device'],a.get('label')))))
         for entry in data['retests']:
             if entry['bug']==item['id']:
-                add('Ретест',' · '.join(entry[k] for k in ('time','build','platform','status','note') if k in entry))
+                label='Ретест'
+                if 'systemIndex' in entry:
+                    label+=f' (система {entry["systemIndex"]+1})'
+                add(label,' · '.join(entry[k] for k in ('time','build','platform','status','note') if k in entry))
     return '\n'.join(lines)+'\n'

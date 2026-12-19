@@ -93,6 +93,14 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not complete(dict(good,numTotalTests=0,numPassedTests=0,testResults=[]),0)
     assert not complete(dict(good,numPendingTests=1))
     assert not complete(dict(good,numFailedTestSuites=1))
+    cases=[dict(status='passed',fullName=name) for name in ('rename','reopen')]
+    named=dict(good,numTotalTests=2,numPassedTests=2,expectedNames=['rename','reopen'],
+               testResults=[dict(suite,assertionResults=cases)])
+    assert complete(named,2)
+    cases[1]=cases[0]
+    compared=json.loads(invoke('summary','--stdin','--exit-code','0',raw=json.dumps(named).encode()).stdout)
+    assert compared['missingNames']==compared['unexpectedNames']==1 and not compared['complete']
+    assert 'rename' not in str(compared)
     assert state(home)==start
     assert invoke('--kit-version').stdout.strip()==(home/'qa-acceptance/VERSION').read_bytes().strip()
 
@@ -115,7 +123,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert handoff([bug],task='../outside').returncode
     assert handoff([bug,dict(bug,actual='Другой результат')]).returncode
     assert state(home)==start
-    filtered=[dict(bug,title='Исключить',**r) for r in
+    filtered=[dict(bug,id='B-filter',title='Исключить',**r) for r in
               (dict(platform='pc'),dict(platform='mobile'),dict(status='Исправлен'),dict(status='pass'),
                dict(status='blocked'),dict(status='Не проверен'),dict(status='unknown'),dict(technical=True))]
     rows=[bug,dict(bug,platform='a16',status='Повторяется'),*filtered]
@@ -138,6 +146,17 @@ with tempfile.TemporaryDirectory() as tmp:
     empty=Path(no_bugs['path']).read_text('utf8')
     assert no_bugs['needed'] and not no_bugs['count'] and 'Устройство недоступно' in empty
     assert 'ожидающих проверки на iOS, нет' in empty and 'Статус на iOS' not in empty
+    fixed=dict(bug,status='Исправлен')
+    assert not json.loads(handoff([bug,fixed]).stdout)['count']
+    assert json.loads(handoff([bug,fixed,dict(bug,status='Повторно открыт')]).stdout)['count']==1
+    two=json.loads(handoff([bug,dict(bug,platform='a16'),fixed]).stdout)
+    text=Path(two['path']).read_text('utf8')
+    assert two['count']==1 and 'Android 16' in text and 'Android 14' not in text
+    across=json.loads(handoff([dict(bug,task=t) for t in (901,902)],task=None).stdout)
+    assert across['count']==2 and all(f'№{t} · B-01' in Path(across['path']).read_text('utf8') for t in (901,902))
+    assert handoff([dict(bug,task=902)]).returncode
+    assert json.loads(handoff([dict(bug,systemIndex=1),dict(bug,systemIndex=2),
+                               dict(fixed,systemIndex=1)]).stdout)['count']==1
     assert all(state(home)[file]==value for file,value in start.items())
     print('OK: iOS handoff, host and platform gates, standalone content, partial and empty coverage')
 

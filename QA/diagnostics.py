@@ -1,4 +1,5 @@
 """Short, local diagnostics. No browser, tracker, emulator or product is started."""
+from collections import Counter
 import hashlib
 import io
 import json
@@ -77,7 +78,7 @@ def device_candidates(platforms,sdk=None):
         result['android']=None if lines is None else sum(
             1 for line in lines if re.match(r'^\S+\s+device(?:\s|$)',line)
             and not re.search(r'^emulator-|\b(?:model|product|device):(?:sdk_|generic|emulator|vbox|goldfish|ranchu)',line,re.I)
-            and (':' not in line.split()[0] or '._adb-tls-connect.' in line.split()[0]))
+            and not re.match(r'^(?:127\.[\d.]+|localhost|\[?::1\]?):\d+\s',line,re.I))
     if scope & {'mobile','ios'}:
         lines=listing(shutil.which('idevice_id'),'-l')
         if lines is not None:
@@ -170,10 +171,21 @@ def test_summary(doc, *, exit_code=None,expected=None):
     if not isinstance(doc, dict) or 'testResults' not in doc:
         raise ValueError('Для JSON нужна сводка Vitest или Jest с testResults')
     failures = []
+    names=doc.get('expectedNames')
+    if names is not None:
+        if not isinstance(names,list) or not all(isinstance(n,str) and n.strip() for n in names):
+            raise ValueError('Для expectedNames нужен список полных имён тестов.')
+        if expected is None:
+            expected=len(names)
+    actual=Counter()
     confirmed=executed=0
     incomplete=False
     for suite in doc['testResults']:
         items = suite.get('assertionResults', [])
+        if names is not None:
+            for case in items:
+                if case.get('status') in ('passed','failed') and isinstance(case.get('fullName'),str):
+                    actual[case['fullName']]+=1
         confirmed+=sum(case.get('status')=='passed' for case in items)
         executed+=sum(case.get('status') in ('passed','failed') for case in items)
         incomplete |= suite.get('status')!='passed' or any(case.get('status')!='passed' for case in items)
@@ -189,6 +201,11 @@ def test_summary(doc, *, exit_code=None,expected=None):
               and doc.get('numTotalTestSuites')==doc.get('numPassedTestSuites')
               and confirmed==doc['numTotalTests']==doc['numPassedTests'] and confirmed>0
               and expected==confirmed)
-    return {'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],'executed':executed,
+    comparison={}
+    if names is not None:
+        wanted=Counter(names)
+        comparison=dict(missingNames=sum((wanted-actual).values()),unexpectedNames=sum((actual-wanted).values()))
+        complete=complete and actual==wanted
+    return {**comparison,'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],'executed':executed,
             'failed': doc['numFailedTests'], 'skipped': skipped, 'expected':expected,
             'failedSuites':failed_suites,'firstFailures':failures[:5],'exitCode':exit_code,'complete':complete}

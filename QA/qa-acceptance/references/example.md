@@ -4,10 +4,14 @@
 
 ```json
 {
-  "task": "901", "release": "800", "branch": "develop",
+  "task": "901", "release": "800", "branch": "develop", "mode":"full",
+  "frontend":"demo 41", "backend":"demo API 2",
   "context": "При переименовании сохраняется исходный цвет.",
-  "recap": {"decision":"Нужна доработка. После сохранения цвет сбрасывается."},
-  "checks": [{"id":"C1","name":"Сохранение цвета","cells":{"a14":"fail","a16":"fail"}}],
+  "plan":[{"id":"C1","platforms":["a14","a16"],"expected":"Цвет синий."}],
+  "checks": [{"id":"C1","name":"Сохранение цвета","expected":"Цвет синий.","cells":{
+    "a14":{"status":"fail","detail":"После открытия цвет серый."},
+    "a16":{"status":"fail","detail":"При повторном открытии цвет серый."}
+  }}],
   "configurations": {
     "first":{"platform":"a14","deviceType":"phone","model":"Pixel 7","environment":"develop"},
     "second":{"platform":"a16","deviceType":"tablet","environment":"develop"}
@@ -33,7 +37,8 @@
 ```json
 {
   "task":"901","featureDevelopment":true,"frontend":"demo 42","backend":"demo API 2",
-  "recap":{"decision":"В сборке 42 цвет сохраняется. Исправление B1 проверено на ПК."},
+  "mode":"full","plan":[{"id":"C1","platforms":["pc"],"expected":"Цвет остаётся синим."}],
+  "recap":{"note":"Исправление B1 проверено на ПК в сборке 42."},
   "checks":[{"id":"C1","name":"Цвет после переименования","cells":{"pc":{"status":"pass","detail":"После повторного открытия цвет синий."}}}],
   "issues":[{
     "id":"B1","criterion":"C1","title":"При переименовании сбрасывается цвет",

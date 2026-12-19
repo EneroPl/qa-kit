@@ -254,6 +254,13 @@ def exercise():
         assert s.row['planfixId']=='904'
         page=s.url+'/r/'+s.id+'/'
         assert result==dict(saved=True,id=s.id,opened=True,reportUrl=page)
+        assert s.saved[s.keys[-1]]['recap']['decision'].startswith('Нужна доработка.')
+        before_calls=len(s.calls)
+        for v in ('ok',' OK ','other'):
+            assert 'C-01/pc' in reject(hub.send,c,dict(example,verdict=v),{},None)
+        assert len(s.calls)==before_calls
+        wrong=dict(example,recap={'decision':'Задача принята'},decision='Задача принята',summary='Задача принята')
+        assert hub.md.report(wrong)['recap']==s.saved[s.keys[-1]]['recap']
         browser.assert_called_once_with(s.link)
         assert s.link not in str(result) and s.token not in str(result)
         browser.reset_mock()
@@ -320,6 +327,7 @@ def exercise():
         item=hub.item(c,s.id,'B-01')
         assert item['foundDuringDevelopment'] and item['fixedDuringDevelopment']
         assert item['actual']==dev['issues'][0]['actual'] and len(s.saved[s.keys[-1]]['retests'])==2
+        assert [row['systemIndex'] for row in s.saved[s.keys[-1]]['retests']]==[0,1]
         assert [a['label'] for a in item['attachments']]==['До','После']
         assert run_cli(['find',s.id,'--platform','android'])[0][0]['fixedDuringDevelopment']
         s.row=previous

@@ -44,6 +44,10 @@ with patch.object(diagnostics.shutil,'which',return_value='adb'), \
      patch.object(diagnostics.subprocess,'check_output',side_effect=[adb.split('privateid')[0],OSError()]):
     assert diagnostics.device_candidates(['a14'])=={'android':0}
     assert diagnostics.device_candidates(['android'])=={'android':None}
+with patch.object(diagnostics,'android_tool',return_value='adb'), \
+     patch.object(diagnostics.subprocess,'check_output',return_value=(
+         '127.0.0.1:5555 device\n192.0.2.7:5555 device model:Demo\n192.0.2.8:5555 offline\n')):
+    assert diagnostics.device_candidates(['android'])=={'android':1}
 with patch.object(diagnostics,'sys',SimpleNamespace(platform='darwin')), \
      patch.object(diagnostics.shutil,'which',side_effect=lambda t:'xcrun' if t=='xcrun' else None), \
      patch.object(diagnostics.subprocess,'check_output',return_value=(
@@ -114,6 +118,29 @@ check=dict(id='C1',name='Имя',actions='Открыть повторно',expec
 row=dict(id='C1',platforms=['pc'],expected='Б')
 good=dict(task='901',frontend='demo 42',backend='API 2',verdict='ok',plan=[row],checks=[check])
 assert md.coverage(good)['verdict']=='ok' and md.report(good)['checks']
+sample=json.loads((ROOT/'qa-acceptance/references/example.md').read_text('utf8').split('```json')[1].split('```')[0])
+assert md.coverage(sample)['verdict']=='fix' and md.report(sample)['recap']['decision'].startswith('Нужна доработка')
+for value in ('fail',{'status':'fail'}):
+    simple=dict(good,checks=[dict(check,cells={'pc':value})])
+    assert 'C1/pc' in md.coverage(simple)['gaps'][0]
+    reject(md.report,simple)
+for value in (None,{},[],{'status':'unverified'}):
+    reject(md.coverage,dict(good,checks=[dict(check,cells={'pc':value})]))
+scoped=dict(good,plan=[dict(row,role='Владелец',precondition='Черновик открыт')])
+assert md.coverage(scoped)['passed']==0
+reject(md.report,scoped)
+scoped['checks']=[dict(check,role='Владелец',precondition='Черновик открыт')]
+assert md.coverage(scoped)['verdict']=='ok'
+for kind in ('technical','incidental'):
+    reject(md.report,dict(good,issues=[dict(id='B1',title='Текст',actual='А',**{kind:True})]))
+for mode in ('bug','quick','regression'):
+    short=dict(good,mode=mode)
+    reject(md.report,short)
+    del short['verdict']
+    assert md.coverage(short)['verdict']!='ok'
+    assert 'только в пределах прогона' in md.report(short)['recap']['decision']
+    del short['plan']
+    assert md.report(short)['checks']
 reject(md.report,good,['pc','mobile'])
 for change in (dict(frontend=''),dict(backend=''),dict(plan=[]),dict(plan=[row,row]),
                dict(plan=[row,dict(row,id='C2')]),dict(plan=[dict(row,expected='А')]),
@@ -147,6 +174,8 @@ bug=checked['issues'][0]
 assert bug['foundDuringDevelopment'] is True and bug['fixedDuringDevelopment'] is True
 assert bug['actual']==dev['issues'][0]['actual'] and len(bug['attachments'])==2
 assert dev==original and md.coverage(dev)['verdict']=='ok'
+different_role=dict(dev,plan=[dict(dev['plan'][0],role='Владелец')],verdict='other')
+assert not md.report(different_role)['issues'][0]['fixedDuringDevelopment']
 assert 'исправлен при разработке' in md.fallback(checked,'offline')
 assert history.select({'items':[dict(bug,kind='bug')]},{'platform':'pc'})[0]['fixedDuringDevelopment']
 assert 'foundDuringDevelopment' not in normalized['issues'][0]
@@ -159,6 +188,30 @@ sent=md.report(ordinary)
 assert sent['retests'][0]['status']=='Исправлен'
 assert sent['issues'][0]['attachments']==original_issue['attachments']
 assert not {'foundDuringDevelopment','fixedDuringDevelopment'} & sent['issues'][0].keys()
+assert md.coverage(ordinary)['verdict']=='ok' and 'принята' in sent['recap']['decision']
+assert sent['retests'][0]['systemIndex']==0
+verified=ordinary['retests'][0]
+for status in ('Исправлен ','неизвестно',''):
+    evidence=dict(ordinary,retests=[dict(bug='B1',platform='pc',status=status)])
+    reject(md.report,evidence)
+    reject(md.coverage,evidence)
+assert md.report(dict(ordinary,retests=[dict(verified,status=' Исправлен ')]))['retests'][0]['status']=='Исправлен'
+for index in (-1,1,False,'0'):
+    reject(md.report,dict(ordinary,retests=[dict(verified,systemIndex=index)]))
+dual=deepcopy(ordinary)
+dual['issues'][0]['systems']=[dict(platform='pc',browser=b) for b in ('Chrome','Firefox')]
+reject(md.report,dual)
+dual['retests']=[dict(verified,systemIndex=0),dict(verified,status='Заблокирован',systemIndex=1)]
+assert md.coverage(dual)['verdict']=='other'
+swapped=deepcopy(dual)
+for entry in swapped['retests']:
+    entry['systemIndex']=1-entry['systemIndex']
+assert md.report(dual)!=md.report(swapped)
+dual['retests'].append(dict(verified,systemIndex=1))
+assert md.coverage(dual)['verdict']=='ok' and len(md.report(dual)['retests'])==3
+dual['retests'].append(dict(verified,systemIndex=0,status='Повторно открыт'))
+assert md.coverage(dual)['verdict']=='other'
+assert 'система 2' in md.fallback(md.report(dual),'offline')
 reject(md.report,dict(dev,featureDevelopment=False))
 reject(md.report,dict(dev,issues=[dict(dev['issues'][0],fixedDuringDevelopment=True)]))
 reject(md.report,dict(dev,issues=[dict(dev['issues'][0],actual='')]))

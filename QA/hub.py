@@ -564,7 +564,9 @@ def main(args):
     if args[:1]==['pair']:
         need(all(value in ('--stdin','--replace','-h','--help') for value in args[1:]),
              'Код подключения нельзя передавать аргументом команды.')
-    parser=argparse.ArgumentParser(prog='qa.py bot',description='QA Bot. Отправка только с явным согласием.')
+    parser=argparse.ArgumentParser(prog='qa.py bot',description=(
+        'QA Bot. send отправляет результат прогона, если пользователь не запретил отправку. '
+        'Для создания отчётов из очереди нужен явный запрос и backfill --approve.'))
     commands=parser.add_subparsers(dest='action',required=True)
     commands.add_parser('init',help='Проверить наличие локальной привязки без сети')
     missing_cmd=commands.add_parser('missing',help='Баги рабочих релизов без отчёта из снимков QA Bot')

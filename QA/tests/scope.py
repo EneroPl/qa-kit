@@ -77,6 +77,7 @@ report=json.loads((ROOT/'examples/desktop.json').read_text('utf8'))
 normalized=md.report(report)
 assert normalized['issues'][0]['platforms']==['pc','android']
 assert normalized['checks'][0]['cells']['ios']['status']=='blocked'
+assert normalized['questions']==report['questions']
 reject(md.report,report,['pc'])
 reject(md.report,dict(report,checks=[]))
 reject(md.report,dict(report,questions=[dict(text='?',to='admin')]))
@@ -118,8 +119,22 @@ check=dict(id='C1',name='Имя',actions='Открыть повторно',expec
 row=dict(id='C1',platforms=['pc'],expected='Б')
 good=dict(task='901',frontend='demo 42',backend='API 2',verdict='ok',plan=[row],checks=[check])
 assert md.coverage(good)['verdict']=='ok' and md.report(good)['checks']
-sample=json.loads((ROOT/'qa-acceptance/references/example.md').read_text('utf8').split('```json')[1].split('```')[0])
+examples=(ROOT/'qa-acceptance/references/example.md').read_text('utf8').split('```json')[1:]
+sample,question,dev=[json.loads(block.split('```')[0]) for block in examples]
 assert md.coverage(sample)['verdict']=='fix' and md.report(sample)['recap']['decision'].startswith('Нужна доработка')
+# An open question is separate from both a confirmed bug and a gap in a required check.
+with_question=dict(good,questions=[question])
+out=md.report(with_question)
+assert out['questions']==[question] and not out['issues'] and not out['retests']
+assert md.coverage(with_question)['verdict']=='ok' and out['recap']==md.report(good)['recap']
+unresolved=dict(with_question,verdict='other',plan=[row,dict(id='C2',platforms=['pc'])],
+    checks=[check,dict(id='C2',name='Обрыв связи при сохранении',cells={'pc':dict(
+        status='unknown',detail='Ответ потерян. Способ подтверждения записи не определён.')})])
+review=md.coverage(unresolved)
+assert review['verdict']=='other' and review['passed']==1 and review['required']==2
+assert not md.report(unresolved)['issues']
+reject(md.report,dict(unresolved,verdict='ok'))
+reject(md.report,dict(unresolved,verdict='fix'))
 for value in ('fail',{'status':'fail'}):
     simple=dict(good,checks=[dict(check,cells={'pc':value})])
     assert 'C1/pc' in md.coverage(simple)['gaps'][0]
@@ -165,8 +180,6 @@ reject(md.verify_fix,dict(fix,unstable=True,attempts=1))
 md.verify_fix(dict(fix,unstable=True,attempts=3))
 
 # A feature test retains the failure, fixes and evidence even after a green run.
-sample=(ROOT/'qa-acceptance/references/example.md').read_text('utf8').split('```json')[-1].split('```')[0]
-dev=json.loads(sample)
 dev.update(plan=[dict(row,expected='Цвет остаётся синим.')],verdict='ok')
 original=deepcopy(dev)
 checked=md.report(dev)

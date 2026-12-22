@@ -293,6 +293,22 @@ verified=md.report(current,['a17'])
 assert verified['issues'][0]['fixedDuringDevelopment']
 entry=verified['retests'][0]
 assert entry['systemIndex']==0 and entry['platform']=='android' and 'Android 17' in entry['note']
+# Re-read the bot projection without the private input flags. Retain an old fix
+# but still reject a new "fixed" observation without fresh evidence.
+saved_bug=dict(verified['issues'][0],kind='bug',history=['Исправлен'],retests=verified['retests'])
+saved_doc=dict(task='901',rid='800',frontend='demo 42',backend='API 2',branch='canary',
+               date='2026-01-01T00:00:00Z',decision=verified['recap']['decision'],
+               checks=verified['checks'],items=[saved_bug],retests=verified['retests'])
+extra=dict(checks=[dict(id='C2',name='Ещё один случай',expected='Б',cells=dict(pc=pc))])
+merged,retained,updates,changed=history.combine([saved_doc],extra,{})
+assert changed and set(merged['checks'][0]['cells'])=={'a17'}
+assert not history.incomplete([saved_doc],merged,dict(required=2,verdict='ok'),{})
+restored=md.report(merged,retained=retained)
+assert restored['retests']==verified['retests']
+assert restored['issues'][0]['fixedDuringDevelopment']
+assert restored['issues'][0]['summary']==verified['issues'][0]['summary']
+reject(history.combine,[saved_doc],dict(extra,retests=[entry]),{})
+reject(md.report,merged)
 current['issues'][0]['systems']=[b]
 reject(md.report,current)
 current['issues'][0].pop('foundDuringDevelopment')

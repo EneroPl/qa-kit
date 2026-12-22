@@ -168,7 +168,7 @@ def coverage(facts,platforms=None):
     return evaluate(facts,platforms,matrix(rows(facts,'checks')))[0]
 
 
-def evaluate(facts,platforms,checks):
+def evaluate(facts,platforms,checks,*,retained=()):
     need(facts.get('mode','full') in ('full','quick','bug','regression'),'Проверьте mode прогона.')
     plan={}
     for item in rows(facts,'plan'):
@@ -250,7 +250,7 @@ def evaluate(facts,platforms,checks):
             need(not selected or p in selected,'Проверьте охват '+key+'/'+p)
             if p not in planned.get(key,[]):
                 gaps.append(f'{key}/{p} вне плана')
-    issues,entries,open_bugs=assess_issues(facts,checks,selected,verified if plan else None)
+    issues,entries,open_bugs=assess_issues(facts,checks,selected,verified if plan else None,retained)
     gaps.extend(key+' основной баг' for key in open_bugs)
     if not counts['required']:
         gaps.append('нет применимых проверок')
@@ -271,7 +271,7 @@ def verify_fix(item):
     return status
 
 
-def assess_issues(facts,checks,scope,verified):
+def assess_issues(facts,checks,scope,verified,retained=()):
     """Bind observations to immutable, per-issue configurations in input order."""
     issues={}
     latest={}
@@ -301,7 +301,13 @@ def assess_issues(facts,checks,scope,verified):
         p=entry.get('platform')
         need(key in issues and p in qa.PLATFORMS and (not scope or p in scope),
              'Ретест возможен только по выбранному багу в пределах охвата.')
-        entry['status']=verify_fix(row)
+        # report.json keeps the published status, not the raw confirmation flags.
+        # Only the exact objects imported by the client can be historical.
+        if id(row) in retained:
+            need(row.get('status') in qa.STATUSES,'Неизвестный статус в истории ретеста.')
+            entry['status']=row['status']
+        else:
+            entry['status']=verify_fix(row)
         info=issues[key]
         matches=[i for i,s in enumerate(info['systems']) if s['platform']==history.platform(p)
                  and (p not in history.ANDROID or s.get('osVersion','').split('.')[0]==history.ANDROID[p])]
@@ -388,7 +394,7 @@ def rows(obj,name):
     return data
 
 
-def report(payload,platforms=None):
+def report(payload,platforms=None,*,retained=()):
     """Convert explicitly supplied facts to the bot schema, without writing a document."""
     facts=payload.get('facts',payload)
     need(isinstance(facts,dict),'Нужны факты проверки.')
@@ -424,7 +430,13 @@ def report(payload,platforms=None):
         check=fields(c,('name','actions','expected','role','precondition'))
         need(check.get('name') and len(check['name'])<=500 and c['cells'],'Укажите имя проверки и результаты.')
         checks.append(dict(check,id=c['id'],cells=c['cells']))
-    review,issues,result['retests']=evaluate(facts,platforms,checked)
+    review,issues,result['retests']=evaluate(facts,platforms,checked,retained=retained)
+    # The bot returns checks but does not expose the original plan on reread.
+    expectations={x['id']:x.get('expected') for x in facts.get('plan',[])}
+    for check in checks:
+        expected=expectations.get(check['id'])
+        if 'expected' not in check and has_text(expected):
+            check['expected']=history.clean(expected)
     result['recap']=dict(decision=decision(facts,review,checks))
     # The bot accepts custom cell keys but only knows the Android family for
     # indexed retests on 17. Keep the local version gate above, then use its wire format.

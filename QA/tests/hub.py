@@ -78,6 +78,18 @@ class Bot(BaseHTTPRequestHandler):
         s.calls.append(self.path)
         if self.headers.get('Authorization')!='Bearer '+s.token:
             return self.answer(401,{})
+        if hasattr(s,'docs'):
+            if self.path=='/api/reports':
+                keys=('id','task','rid','tag','date','source')
+                return self.answer(200,[{k:v for k,v in row.items() if k in keys} for row in s.docs.values()])
+            for key,row in s.docs.items():
+                if self.path=='/api/reports/'+key:
+                    return self.answer(200,{k:row[k] for k in ('id','task','rid','tag','date')})
+                if self.path=='/api/reports/'+key+'/report.json':
+                    return self.answer(200,dict(row,**getattr(s,'override',{})))
+                name=self.path.rsplit('/',1)[-1]
+                if self.path=='/api/reports/'+key+'/media/'+name and name in s.images:
+                    return self.answer(200,s.images[name],'image/jpeg')
         if self.path=='/api/requests/unreported?limit=2&after=901':
             entry=dict(bug='904',task='901',release='800',revision=s.id,title='Bug: date',
                        description='Example\npassword: test\nSecond',extra='not part of the contract')
@@ -139,7 +151,7 @@ class Bot(BaseHTTPRequestHandler):
         else:
             mime=self.headers['Content-Type'].encode()
             parts=list(BytesParser(policy=default).parsebytes(b'Content-Type: '+mime+b'\r\n\r\n'+raw).iter_parts())
-            assert [p.get_param('name',header='content-disposition') for p in parts]==['report','file','file']
+            assert [p.get_param('name',header='content-disposition') for p in parts]==['report']+['file']*len(s.files)
             assert not parts[0].get_filename()
             report=json.loads(parts[0].get_payload(decode=True))
             assert {p.get_filename():p.get_payload(decode=True) for p in parts[1:]}==s.files
@@ -167,6 +179,147 @@ def vault(url,token=None):
     if token:
         store[url]=token
     return store.get(url)
+
+
+
+def exercise_supplements(run_cli,c):
+    """A synthetic calendar acceptance. No external service or user evidence."""
+    # Task 901 stands in for the 10 + SPAN-09 production regression.
+    meta=dict(task='901',rid='800',tag='test.1',branch='canary',frontend='ui-123',backend='api-456')
+    def doc(n,**overrides):
+        report=dict(meta,id=f'{n:032x}',date=f'2026-01-{n:02d}T00:00:00.000Z',
+                    checks=[],items=[],decision='Нужна доработка. SPAN-01/pc',retests=[])
+        report.update(overrides)
+        return report
+    def cell(status,detail):
+        return dict(status=status,detail=detail)
+    def check(i):
+        return dict(id=f'SPAN-{i:02d}',name='Общий календарь' if i==9 else f'Пункт {i}',
+                    expected='Виден период',cells=dict(pc=cell('pass','Период показан'),
+                                                       mobile=cell('pass','Период показан')))
+    raw=[b'\xff\xd8\xff'+bytes([i])*20 for i in range(10)]
+    images={hub.digest(blob)+'.jpg':blob for blob in raw}
+    attachments=[dict(name=name,mime='image/jpeg',device='pc',label=f'Снимок {i}')
+                 for i,name in enumerate(images)]
+    bug=dict(id='B-01',kind='bug',criterion='SPAN-01',priority='P2',severity='Minor',
+             title='Теряется период',actual='Период обрезан',summary='Общий календарь исключён. Период обрезан.',
+             systems=[dict(platform='pc',deviceType='desktop')],attachments=attachments,
+             platforms=['pc'],history=['Повторяется'])
+    question=dict(kind='developer',id='Q-01',title='Как API выбирает календарь?',summary='На второй учётке нет ответа.')
+    retest=dict(bug='B-01',platform='pc',status='Повторяется',systemIndex=0,note='Обрезан',build='ui-123')
+    base=doc(2,checks=[check(i) for i in range(1,12) if i!=9],items=[bug,question],retests=[retest],
+             context='Общий календарь исключён. API на второй учётке уточнить.\nSPAN-02 ограничен.\nSPAN-10 ограничен.')
+    base['checks'][0]['cells']['pc']=cell('fail','Период обрезан')
+    base['checks'][1]['cells']['mobile']=cell('blocked','Недоступен режим SPAN-02')
+    base['checks'][-2]['cells']['pc']=cell('partial','Ограничение SPAN-10')
+    more=doc(3,decision='Быстрая проверка. Пройдено 1.',checks=[
+        dict(id='SPAN-03',name='Пункт 3',cells=dict(pc=cell('pass','Дополнительная сверка')))])
+    other=[doc(4,branch='stage'),doc(5,frontend='ui-other'),doc(6,backend='other'),
+           doc(7,rid='801',tag='test.2'),doc(8,task='902'),doc(9,source='planfix')]
+    s.docs={r['id']:r for r in [doc(1),base,more,*other]}
+    s.images=images
+    prior=s.files
+    s.files=images
+    payload=dict(requestKey=secrets.token_hex(16),facts=dict(task='901',release='test.1',branch='canary',
+        frontend='ui-123',backend='api-456',mode='supplement',checks=[check(9)]))
+    def execute(action,request=payload):
+        return run_cli([action],hub.packed(request))
+    start=len(s.keys)
+    before=len(s.calls)
+    reject(hub.send,c,payload,{},None,approved=False)
+    assert len(s.calls)==before
+    assert execute('send')[2] and len(s.keys)==start
+    preview,_,error=execute('preview')
+    assert not error,error
+    assert preview['base']==base['id'] and preview['additions']==[more['id']]
+    assert preview['checks']==11 and preview['files']==10 and preview['issues']==1
+    assert preview['coverage']['required']==22 and preview['coverage']['passed']==19
+    assert preview['coverage']['verdict']=='fix' and preview['removed']==['Общий календарь исключён.']
+    assert not preview['missing'] and preview['review']
+    assert not any('/media/' in path for path in s.calls[before:])
+    assert not any(r['id'] in path for path in s.calls[before:] for r in other[3:])
+    payload['continuation']=dict(review=preview['review'])
+    for override in (dict(task='777'),dict(tag='test.2'),dict(rid='802'),dict(id='a'*32)):
+        s.override=override
+        assert execute('send')[2] and len(s.keys)==start
+    del s.override
+    original=base['decision']
+    base['decision']+=' · SPAN-12/pc unknown без наблюдения'
+    incomplete=execute('preview')[0]
+    assert incomplete['missing'] and not incomplete['review'] and execute('send')[2]
+    base['decision']=original
+    saved=base['checks'][0].pop('expected')
+    assert execute('preview')[0]['missing'] and execute('send')[2]
+    base['checks'][0]['expected']=saved
+    conflict=deepcopy(payload)
+    conflict['facts']['issues']=[dict(id='B-01',title='Совсем другой дефект',actual='Факт')]
+    assert execute('send',conflict)[2] and len(s.keys)==start
+    explicit=deepcopy(payload)
+    explicit['continuation'].update(base=base['id'],additions=[more['id']])
+    assert execute('preview',explicit)[0]['base']==base['id']
+    excluded=deepcopy(payload)
+    excluded['facts']['checks'][0]['cells']['mobile']=cell('blocked','Нет доступа')
+    blocked=execute('preview',excluded)[0]
+    assert not blocked['removed'] and 'Общий календарь исключён' in blocked['context']
+    excluded['continuation']['resolved']={'SPAN-09':['Общий календарь исключён.']}
+    assert execute('preview',excluded)[2]
+    first=next(iter(images))
+    s.images=dict(images)
+    s.images[first]=b'\xff\xd8\xff'+bytes(30)
+    assert 'SHA-256' in execute('send')[2]
+    del s.images[first]
+    assert execute('send')[2] and len(s.keys)==start
+    s.images=images
+    base['tag']='wrong'
+    assert execute('send')[2] and len(s.keys)==start
+    base['tag']=meta['tag']
+    s.docs[more['id']]=dict(more,checks=[check(4)])
+    assert execute('send')[2] and len(s.keys)==start
+    s.docs[more['id']]=more
+    bad=deepcopy(payload)
+    bad['facts']['frontend']='missing'
+    assert execute('send',bad)[2] and len(s.keys)==start
+    before=len(s.calls)
+    with patch.object(hub,'open_browser') as browser:
+        result,_,err=execute('send')
+        assert not err and result['saved'] and result['reportUrl'].endswith('/r/'+s.id+'/'),err
+        browser.assert_called_once()
+    assert len(s.keys)==start+1 and sum('/media/' in path for path in s.calls[before:])==10
+    sent=s.saved[s.keys[-1]]
+    assert sent['recap']['decision'].startswith('Нужна доработка.')
+    checks={row['id']:row for row in sent['checks']}
+    assert len(sent['checks'])==len(checks)==11 and checks['SPAN-09']==check(9)
+    assert checks['SPAN-03']['cells']['pc']['detail']=='Дополнительная сверка'
+    assert checks['SPAN-03']['cells']['mobile']['detail']=='Период показан'
+    assert checks['SPAN-02']['cells']['mobile']['status']=='blocked'
+    assert checks['SPAN-10']['cells']['pc']['status']=='partial'
+    assert 'Общий календарь исключён' not in str(sent)
+    assert 'API на второй учётке' in sent['context'] and 'без повторного прогона' in sent['context']
+    assert sent['questions'][0]['id']=='Q-01' and sent['retests']==[retest]
+    retained,=sent['issues']
+    assert retained['id']=='B-01' and retained['summary']=='Период обрезан.'
+    assert [(a['file'],a['label'],a['device']) for a in retained['attachments']]==[
+        (a['name'],a['label'],a['device']) for a in attachments]
+    latest=doc(10,checks=sent['checks'],items=[dict(retained,kind='bug',attachments=attachments),question],
+               context=sent['context'],retests=sent['retests'],decision=sent['recap']['decision'])
+    s.docs[latest['id']]=latest
+    repeat,_,err=execute('send')
+    assert not err and repeat['unchanged'] and repeat['id']==latest['id'] and len(s.keys)==start+1
+    assert execute('preview')[0]['unchanged']
+    # A separate acceptance can turn green only after its last real gap closes.
+    gap=doc(12,checks=[check(9)],context='На телефоне недоступен просмотр. API на второй учётке уточнить.',
+            decision='Приёмка остаётся открытой. SPAN-09/mobile blocked')
+    gap['checks'][0]['cells']['mobile']=cell('blocked','Нет доступа')
+    s.docs[gap['id']]=gap
+    case=deepcopy(payload)
+    case['facts']['checks']=[dict(id='SPAN-09',cells={'mobile':cell('pass','Виден период')})]
+    case['continuation']=dict(resolved={'SPAN-09':['На телефоне недоступен просмотр.']})
+    summary=execute('preview',case)[0]
+    assert summary['coverage']['verdict']=='ok' and summary['coverage']['passed']==2
+    assert 'недоступен просмотр' not in summary['context'] and 'API на второй' in summary['context']
+    assert len(s.keys)==start+1
+    del s.docs,s.images
+    s.files=prior
 
 
 def exercise():
@@ -378,6 +531,9 @@ def exercise():
         path.unlink()
     assert '/forbidden' not in s.calls and '/api/reports/inbox' not in s.calls
     assert s.calls.count('/api/pair')==3
+    s.link=s.url+'/open#'+secrets.token_urlsafe(24)
+    s.status=None
+    exercise_supplements(run_cli,c)
     assert not list(Path.cwd().iterdir())
 
 
@@ -397,3 +553,4 @@ with ThreadingHTTPServer(('127.0.0.1',0),Bot) as server,tempfile.TemporaryDirect
         server.shutdown()
         worker.join()
 print('OK: isolated QA Bot, pairing, revoked credentials, JSON, multipart, idempotency, receipt, open, filters, media integrity, backup')
+print('OK: 10 + SPAN-09, full report, 10 original attachments, previous supplements, gaps, status and duplicate protection')

@@ -158,8 +158,9 @@ class Client:
 
     def request(self,method,path,data=None,*,mime='application/json',key=None,limit=4*md.LIMIT):
         pairing=path=='/api/pair'
-        publishing=path=='/api/reports'
-        need((method=='GET' and (ROUTES.fullmatch(path) or QUEUE.fullmatch(path))) or
+        publishing=method=='POST' and path=='/api/reports'
+        need((method=='GET' and (ROUTES.fullmatch(path) or QUEUE.fullmatch(path) or
+                                 re.fullmatch('/api/reports(?:/'+ID+')?',path))) or
              (method=='POST' and (pairing or publishing or SUBMIT.fullmatch(path) or re.fullmatch('/api/reports/'+ID+'/open',path))),
              'Недопустимая команда QA Bot.')
         headers={'Accept':'application/json'}
@@ -364,10 +365,18 @@ def backup(report,reason):
 
 def send(client,payload,files,platforms,*,approved=True):
     need(approved,'Отправка отчёта отключена.')
+    if 'continuation' in payload or payload.get('facts',payload).get('mode')=='supplement':
+        return supplement(client,payload,files,platforms,preview=False)
     report=md.report(payload,platforms)
+    return publish_report(client,payload,report,files)
+
+
+def publish_report(client,payload,report,files,*,strict=False):
     try:
         data,mime,key=encode(report,files)
     except qa.Problem as error:
+        if strict:
+            raise
         return backup(report,str(error))
     if 'requestKey' in payload:
         key=payload['requestKey']
@@ -448,6 +457,169 @@ def document(client,identifier,name):
     if name=='report.json':
         need(isinstance(value,dict) and value.get('id')==identifier,'Отчёт не совпадает с запрошенным ID.')
     return value
+
+
+
+def matching_reports(client,fresh,options):
+    """Only enumerate report metadata. Fetch documents for this exact task/release."""
+    from datetime import datetime, timezone
+    task=str(fresh.get('task',''))
+    release=str(fresh.get('release',''))
+    need(re.fullmatch(NUMBER,task) and re.fullmatch(r'[A-Za-z0-9_.+-]{1,99}',release),
+         'Для допроверки нужны точный номер основной задачи и релиз.')
+    env=('branch','frontend','backend')
+    need(all(md.has_text(fresh.get(k)) for k in ('branch','backend')) and
+         (md.has_text(fresh.get('frontend')) or all(set(c.get('cells',{}))=={'backend'}
+          for c in md.rows(fresh,'checks'))),'Сверьте ветку и обе сборки допроверки.')
+    listing=client.request('GET','/api/reports')
+    need(isinstance(listing,list) and all(isinstance(r,dict) for r in listing),'Нет списка отчётов QA Bot.')
+    def matches(r):
+        return (str(r.get('task'))==task and not r.get('sample') and r.get('source')!='planfix'
+                and release in (str(r.get('rid','')),r.get('tag')))
+    def date(r):
+        try:
+            d=datetime.fromisoformat(r['date'].replace('Z','+00:00'))
+            if d.tzinfo:
+                return d.astimezone(timezone.utc)
+        except (ValueError,KeyError,AttributeError):
+            pass
+        raise qa.Problem('Нельзя установить порядок исходных отчётов.')
+    rows=[r for r in listing if matches(r)]
+    base=options.get('base')
+    supplements=options.get('additions',[])
+    need(isinstance(supplements,list) and (not supplements or base),'Для дополнений укажите ID основы.')
+    explicit=([base]+supplements) if base else []
+    for key in explicit:
+        path=report_path(key)
+        if not any(r.get('id')==key for r in rows):
+            need('additions' in options,'Основа за пределами списка. Сверьте и укажите ID всех дополнений в additions.')
+            meta=client.request('GET',path)
+            need(isinstance(meta,dict) and meta.get('id')==key and matches(meta),
+                 'Выбранная основа или дополнение не соответствует задаче и релизу.')
+            rows.append(meta)
+    need(rows,'В последних 50 отчётах нет подходящей основы. Уточните задачу, релиз и ID полного отчёта.')
+    need(len({(str(r.get('rid')),r.get('tag')) for r in rows})==1,'Неоднозначный релиз. Уточните его ID.')
+    ordered=sorted(rows,key=date,reverse=True)
+    need(len({r['id'] for r in rows})==len(rows),'Дубли ID в списке QA Bot.')
+    selected=[]
+    for meta in ordered:
+        doc=document(client,meta['id'],'report.json')
+        need(all(str(doc.get(k,''))==str(meta.get(k,'')) for k in ('task','rid','tag','date')) and
+             re.fullmatch(NUMBER,str(doc.get('rid',''))) and md.has_text(doc.get('tag')),
+             'Документ расходится с номером задачи, релизом или датой в списке.')
+        if any(doc.get(k) and doc[k]!=fresh.get(k,'') for k in env):
+            continue
+        need(all(doc.get(k,'')==fresh.get(k,'') for k in env),
+             'Не хватает сведений об окружении исходного отчёта. Сверьте ветку и сборки.')
+        need(not selected or date(doc)!=date(selected[-1]),'Нельзя определить порядок дополнений с одной датой.')
+        if 'bugs' in meta:
+            need(sum(card.get('kind')=='bug' for card in md.rows(doc,'items'))==
+                 meta['bugs']+meta.get('fixedBugs',0),'Не хватает исходных багов. Публикация остановлена.')
+        decision=doc.get('decision') or ''
+        full=doc.get('mode')=='full' or decision.startswith(
+            ('Задача принята','Нужна доработка','Приёмка остаётся открытой'))
+        part=doc.get('mode') in ('quick','bug','supplement','regression') or decision.startswith(
+            ('Быстрая проверка','Проверка бага','Регресс','Допроверка','Дополнение','Дополнительная проверка'))
+        need(full or part or meta['id'] in explicit,
+             'Не определён тип отчёта '+meta['id']+'. Сверьте ID основы и дополнений.')
+        selected.append(doc)
+        if full or meta['id']==base:
+            need(not part and (not base or meta['id']==base) and set(explicit)<={r['id'] for r in selected},
+                 'Основа устарела или дополнение относится к другой приёмке. Сверьте источники.')
+            return list(reversed(selected)),[r['id'] for r in ordered if r in listing]
+    raise qa.Problem('Нет полного отчёта для этой ветки и сборки. Отдельный отчёт не отправлен.')
+
+
+def collect_media(sources,fresh,files):
+    """Keep captions per card. Reuse identical immutable content across cards."""
+    remote={}
+    local={}
+    for doc in sources:
+        for item in md.rows(doc,'items'):
+            attachments=[]
+            for a in md.rows(item,'attachments'):
+                name=a.get('name','')
+                mime=a.get('mime')
+                need(isinstance(name,str) and re.fullmatch(MEDIA,name) and
+                     md.FORMATS.get(mime)==name.split('.')[-1],'Неполные сведения об исходном вложении.')
+                remote[name]=(doc['id'],mime)
+                attachments.append(dict(file=name,device=a.get('device','all'),label=a.get('label') or name))
+            item['attachments']=attachments
+    used=set()
+    for card in md.rows(fresh,'issues')+md.rows(fresh,'questions'):
+        for a in md.rows(card,'attachments'):
+            original=a.get('file')
+            need(isinstance(original,str) and md.FILE.fullmatch(original) and original in files,
+                 'Не хватает нового вложения допроверки.')
+            raw=files[original]
+            mime=md.identify(raw)
+            name=digest(raw)+'.'+md.FORMATS[mime]
+            used.add(original)
+            local[name]=raw
+            a.update(file=name,device=a.get('device','all'),label=a.get('label') or original)
+    need(used==set(files),'Есть непривязанные вложения допроверки.')
+    need(len(set(local)|set(remote))<=24,'В полном отчёте больше 24 файлов. Нужна сверка до отправки.')
+    return remote,local
+
+
+def supplement(client,payload,files,platforms,*,preview):
+    from copy import deepcopy
+    fresh=deepcopy(payload.get('facts',{}))
+    options=payload.get('continuation',{})
+    need(isinstance(fresh,dict) and isinstance(options,dict) and
+         set(options)<={'base','additions','plan','resolved','review'},
+         'Сверьте facts и параметры continuation.')
+    need('continuation' in payload or fresh.get('mode')=='supplement',
+         'Укажите facts.mode = supplement, чтобы не отправить дополнение отдельно.')
+    need(not any(fresh.get(k) for k in ('media','attachments')),
+         'Прикрепите материалы к конкретному багу или вопросу.')
+    need(all(k not in payload or str(payload[k])==str(fresh.get(k)) for k in ('task','release')),
+         'Номера задачи или релиза расходятся.')
+    batch=md.matrix(md.rows(fresh,'checks'))
+    need(batch and all(c['cells'] for c in batch.values()),'Нужны фактические результаты допроверки.')
+    for scope in (platforms,fresh.get('platforms')):
+        if scope:
+            need(all(set(c['cells'])<=set(scope) for c in batch.values()) and
+                 all(r.get('platform') in scope for r in md.rows(fresh,'retests')),
+                 'Допроверка вне запрошенного охвата.')
+            for bug in md.rows(fresh,'issues'):
+                history.systems(bug,fresh.get('configurations',{}),scope)
+    sources,index=matching_reports(client,fresh,options)
+    remote,media=collect_media(sources,fresh,files)
+    facts,retained,updates,changed=history.combine(sources,fresh,options)
+    removed,notes=history.reconcile(facts,sources,updates,options)
+    coverage=md.evaluate(facts,None,md.matrix(facts['checks']),retained=retained)[0]
+    report=md.report(facts,retained=retained)
+    source_ids=[r['id'] for r in sources]
+    stamp=digest(packed([source_ids,report]))
+    base=sources[0]
+    warnings=history.incomplete(sources,facts,coverage,options)
+    if preview:
+        info=dict(base=base['id'],additions=source_ids[1:],review=None if warnings else stamp,
+                  missing=warnings,checks=len(facts['checks']),
+                  issues=len(facts['issues']),files=len(set(remote)|set(media)),coverage=coverage,
+                  decision=report['recap']['decision'],context=report.get('context',''),
+                  removed=removed,limitations=notes,unchanged=not changed and not removed)
+        history.clean(qa.inline(info))
+        return info
+    need(not warnings,'Неполные исходные данные. Проверьте missing в bot preview. Публикации не было.')
+    if not changed and not removed:
+        return dict(confirmation(client,base['id']),unchanged=True,opened=False)
+    need(options.get('review')==stamp,'Перед отправкой выполните bot preview и сверьте новый состав, ограничения и покрытие.')
+    for name,(identifier,mime) in remote.items():
+        if name not in media:
+            raw,kind=client.request('GET',report_path(identifier)+'/media/'+name,limit=md.MEDIA_LIMIT)
+            need(kind==mime==md.identify(raw) and name==digest(raw)+'.'+md.FORMATS[mime],
+                 'Исходное вложение не прошло проверку типа или SHA-256. Отчёт не отправлен.')
+            media[name]=raw
+            need(sum(map(len,media.values()))<=FORM_LIMIT,'Вложения превышают лимит формы. Отчёт не отправлен.')
+    # Recheck the source window after downloading media. The service has no conditional POST.
+    latest=client.request('GET','/api/reports')
+    current={r['id'] for r in latest if str(r.get('task'))==str(base['task']) and
+             str(r.get('rid'))==str(base['rid']) and r.get('tag')==base['tag'] and
+             not r.get('sample') and r.get('source')!='planfix'}
+    need(current==set(index),'Список отчётов изменился. Повторите сверку через bot preview.')
+    return publish_report(client,payload,report,media,strict=True)
 
 
 def target_filter(bug,task):
@@ -586,6 +758,9 @@ def main(args):
     publish.add_argument('--approve',action='store_true',help=argparse.SUPPRESS)
     publish.add_argument('--platforms')
     publish.add_argument('--media-stdin',action='store_true')
+    preview=commands.add_parser('preview',help='Сверить дополнение с полной приёмкой без публикации')
+    preview.add_argument('--platforms')
+    preview.add_argument('--media-stdin',action='store_true')
     commands.add_parser('receipt',help='Сверить квитанцию по requestKey из JSON в stdin')
     commands.add_parser('clear').add_argument('handle')
     for action in ('open','item','media','find','document'):
@@ -611,8 +786,11 @@ def main(args):
     if a.action=='clear':
         print(qa.inline(clear(a.handle)))
         return
-    if a.action=='send':
+    if a.action in ('send','preview'):
         payload,files=read_input(sys.stdin.buffer,a.media_stdin)
+        if a.action=='preview':
+            print(qa.inline(supplement(Client(),payload,files,qa.platform_scope(a.platforms),preview=True)))
+            return
         result=send(Client(),payload,files,qa.platform_scope(a.platforms))
         print(qa.inline(result))
         if result['saved'] is not True:

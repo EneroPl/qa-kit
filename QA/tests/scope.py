@@ -42,12 +42,18 @@ with patch.object(diagnostics.shutil,'which',side_effect=lambda tool:tool), \
     assert [c.args[0] for c in call.call_args_list]==[['adb','devices','-l'],['idevice_id','-l']]
 with patch.object(diagnostics.shutil,'which',return_value='adb'), \
      patch.object(diagnostics.subprocess,'check_output',side_effect=[adb.split('privateid')[0],OSError()]):
-    assert diagnostics.device_candidates(['a14'])=={'android':0}
+    assert diagnostics.device_candidates(['a17'])=={'android':0}
     assert diagnostics.device_candidates(['android'])=={'android':None}
 with patch.object(diagnostics,'android_tool',return_value='adb'), \
      patch.object(diagnostics.subprocess,'check_output',return_value=(
          '127.0.0.1:5555 device\n192.0.2.7:5555 device model:Demo\n192.0.2.8:5555 offline\n')):
     assert diagnostics.device_candidates(['android'])=={'android':1}
+with patch.object(diagnostics,'android_tool',return_value='adb'), \
+     patch.object(diagnostics.subprocess,'check_output',return_value=adb) as call:
+    scan=diagnostics.doctor(None,['a17'],devices=True)
+    assert scan['android']['adb'] and scan['deviceCandidates']=={'android':1}
+    assert 'privateid' not in str(scan)
+    assert [c.args[0] for c in call.call_args_list]==[['adb','devices','-l']]
 with patch.object(diagnostics,'sys',SimpleNamespace(platform='darwin')), \
      patch.object(diagnostics.shutil,'which',side_effect=lambda t:'xcrun' if t=='xcrun' else None), \
      patch.object(diagnostics.subprocess,'check_output',return_value=(
@@ -69,7 +75,8 @@ for platform,expected in [('darwin','macOS'),('win32','Windows'),('linux','Linux
             args=SimpleNamespace(host='local',platforms='a14',ios='none')
             assert qa.ios_handoff(args)=={'needed':False}
 
-assert qa.platform_scope('pc')==['pc'] and len(qa.platform_scope('all'))==4
+assert qa.platform_scope('pc')==['pc'] and qa.platform_scope('a17')==['a17']
+assert qa.platform_scope('all')==['pc','mobile','a14','a16','a17']
 assert qa.platform_scope('android,ios')==['android','ios']
 reject(qa.platform_scope,'pc,pc')
 reject(qa.platform_scope,'mboile')
@@ -96,6 +103,8 @@ properties={'ro.product.model':'Pixel 7','ro.build.version.release':'14'}
 assert history.android_system(properties.__getitem__,build='123')==dict(platform='android',
     deviceType='unknown',model='Pixel 7',os='Android',osVersion='14',build='123')
 reject(history.system,{'platform':'a14','osVersion':'16'})
+reject(history.system,{'platform':'a17','osVersion':'16'})
+assert history.system({'platform':'a17'})==dict(platform='android',deviceType='unknown',osVersion='17')
 reject(history.system,{'platform':'pc','viewport':{'width':0,'height':900}})
 reject(history.system,{'platform':'pc','environment':'custom'})
 reject(history.system,{'model':'C:/Users/private/file'})
@@ -122,6 +131,17 @@ assert md.coverage(good)['verdict']=='ok' and md.report(good)['checks']
 examples=(ROOT/'qa-acceptance/references/example.md').read_text('utf8').split('```json')[1:]
 sample,question,dev=[json.loads(block.split('```')[0]) for block in examples]
 assert md.coverage(sample)['verdict']=='fix' and md.report(sample)['recap']['decision'].startswith('Нужна доработка')
+sent=md.report(sample,['a17','a16'])
+assert [s['osVersion'] for s in sent['issues'][0]['systems']]==['17','16']
+assert set(sent['checks'][0]['cells'])=={'android','a16'}
+assert 'Android 17' in sent['checks'][0]['cells']['android']['detail']
+assert 'a17' in sample['checks'][0]['cells']
+reject(md.report,sample,['a17'])
+mixed_os=deepcopy(sample)
+mixed_os['checks'][0]['cells']['android']=dict(status='pass',detail='Физический телефон, Android 15')
+mixed_os['plan'][0]['platforms'].append('android')
+sent=md.report(mixed_os)
+assert {p:c['status'] for p,c in sent['checks'][0]['cells'].items()}==dict(a17='fail',a16='fail',android='pass')
 # An open question is separate from both a confirmed bug and a gap in a required check.
 with_question=dict(good,questions=[question])
 out=md.report(with_question)
@@ -170,6 +190,14 @@ both=deepcopy(good)
 both['plan'][0].update(platforms=['pc','mobile'],na={'mobile':'Только ПК по требованию'})
 both['checks'][0]['cells']['mobile']=dict(status='na',detail='Вне применимости')
 assert md.coverage(both)['na']==1 and md.report(both)
+desktop_only=deepcopy(both)
+desktop_only['plan'][0]['platforms'].append('a17')
+desktop_only['checks'][0]['cells']['a17']=dict(status='na',detail='Обработчик подключён только в клиенте ПК')
+assert md.coverage(desktop_only)['verdict']=='other'
+desktop_only['plan'][0]['na']['a17']='Модуль импортируется только в настольном меню'
+assert md.coverage(desktop_only)['na']==2 and md.coverage(desktop_only)['verdict']=='ok'
+desktop_only['checks'][0]['cells']['a17']=dict(status='blocked',detail='Нет доступа к сборке')
+assert md.coverage(desktop_only)['verdict']=='other'
 both['plan'][0]['na']['pc']='Не применимо'
 both['checks'][0]['cells']['pc']['status']='na'
 reject(md.report,both)
@@ -256,6 +284,21 @@ multi['retests']=[dict(retest,platform='a14')]
 reject(md.report,multi)
 multi['retests'].append(dict(retest,platform='a16'))
 assert md.report(multi)['issues'][0]['fixedDuringDevelopment']
+current=deepcopy(dev)
+current['issues'][0]['systems']=[dict(a,platform='a17')]
+current['checks'][0]['cells']={'a17':pc}
+current['plan'][0]['platforms']=['a17']
+current['retests']=[dict(retest,platform='a17')]
+verified=md.report(current,['a17'])
+assert verified['issues'][0]['fixedDuringDevelopment']
+entry=verified['retests'][0]
+assert entry['systemIndex']==0 and entry['platform']=='android' and 'Android 17' in entry['note']
+current['issues'][0]['systems']=[b]
+reject(md.report,current)
+current['issues'][0].pop('foundDuringDevelopment')
+current['issues'][0].pop('developmentFix')
+assert md.coverage(current)['verdict']=='other'
+reject(md.report,current)
 two=deepcopy(dev)
 two['issues'][0]['systems'].append(dict(platform='pc',browser='Firefox'))
 reject(md.report,two)

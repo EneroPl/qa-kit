@@ -152,6 +152,10 @@ with tempfile.TemporaryDirectory() as tmp:
     two=json.loads(handoff([bug,dict(bug,platform='a16'),fixed]).stdout)
     text=Path(two['path']).read_text('utf8')
     assert two['count']==1 and 'Android 16' in text and 'Android 14' not in text
+    current=json.dumps(dict(title='Учебный прогон',task=903,bugs=[dict(bug,platform='a17'),bug])).encode()
+    result17=json.loads(invoke(*cmd,'a17','--host','unknown',raw=current).stdout)
+    content17=Path(result17['path']).read_text('utf8')
+    assert result17['count']==1 and 'Android 17' in content17 and 'Android 14' not in content17
     across=json.loads(handoff([dict(bug,task=t) for t in (901,902)],task=None).stdout)
     assert across['count']==2 and all(f'№{t} · B-01' in Path(across['path']).read_text('utf8') for t in (901,902))
     assert handoff([dict(bug,task=902)]).returncode

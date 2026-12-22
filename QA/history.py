@@ -1,13 +1,12 @@
 """QA Bot observations: structured configurations and read-only selection of bugs."""
 import re
 
-from qa import need
+from qa import ANDROID_VERSIONS as ANDROID, need
 
 PLATFORMS = ('pc','mobile','android','ios','backend','unknown')
 TYPES = ('desktop','phone','tablet','server','unknown')
 FIELDS = ('model','os','osVersion','browser','browserVersion','appVersion','build',
           'environment','backendEnvironment','branch','locale')
-ANDROID = {'a14':'14','a16':'16'}
 SENSITIVE = re.compile(
     r'(?i)qa_[\w-]{32}\b|/open#|(?:^|\s)bearer\s+|(?:cookie|password|token|authorization|пароль)\s*[:=]|'
     r'[a-z]:[\\/]|/(?:home|users)/|data:[^\s,]*;base64,|\bbase64,|[\w.+-]+@[\w.-]+\.\w+')

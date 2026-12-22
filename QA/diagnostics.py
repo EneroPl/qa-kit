@@ -11,6 +11,8 @@ import socket
 import subprocess
 import sys
 
+from qa import ANDROID
+
 
 def checkout_state(base):
     state = {'exists': base.is_dir(), 'nodeModules': (base / 'node_modules').is_dir(),
@@ -73,7 +75,7 @@ def device_candidates(platforms,sdk=None):
 
     scope=set(platforms or [])
     result={}
-    if scope & {'mobile','android','a14','a16'}:
+    if 'mobile' in scope or scope & ANDROID:
         lines=listing(android_tool(sdk,'platform-tools','adb'),'devices','-l')
         result['android']=None if lines is None else sum(
             1 for line in lines if re.match(r'^\S+\s+device(?:\s|$)',line)
@@ -136,7 +138,7 @@ def doctor(checkout, platforms, *, sdk=None, ports=None, backend=None, devices=F
                 result['nodeVersion']=version
         except (OSError,subprocess.SubprocessError):
             pass
-    if sdk or platforms and set(platforms) & {'a14', 'a16', 'android'}:
+    if sdk or platforms and set(platforms) & ANDROID:
         result['android'] = android_tools(sdk)
     if devices:
         result['deviceCandidates']=device_candidates(platforms,sdk)

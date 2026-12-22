@@ -5,13 +5,13 @@
   "branch": "develop",
   "context": "Редактор меняет только название. Выбранный цвет должен остаться прежним.",
   "mode": "full", "frontend": "demo 41", "backend": "demo API 2",
-  "plan": [{"id":"C-01","platforms":["pc","a14","ios"],"role":"Редактор",
+  "plan": [{"id":"C-01","platforms":["pc","a17","ios"],"role":"Редактор",
             "precondition":"Выбран синий цвет","expected":"У проекта новое имя и прежний цвет."}],
   "checks": [{
     "id": "C-01", "name": "Сохранение цвета", "role": "Редактор",
     "precondition": "Выбран синий цвет", "actions": ["Сменить имя", "Сохранить и открыть повторно"],
     "expected": "У проекта новое имя и прежний цвет.",
-    "cells": {"pc":{"status":"fail","detail":"Цвет серый"},"a14":{"status":"fail","detail":"Цвет серый"},
+    "cells": {"pc":{"status":"fail","detail":"Цвет серый"},"a17":{"status":"fail","detail":"В эмуляторе цвет серый"},
               "ios":{"status":"blocked","detail":"Нет доступа к сборке."}}
   }],
   "issues": [{
@@ -20,7 +20,7 @@
     "platforms":["pc","android"],
     "systems":[
       {"platform":"pc","deviceType":"desktop","os":"Windows","osVersion":"11","browser":"Chrome","browserVersion":"140","viewport":{"width":1440,"height":900},"environment":"develop"},
-      {"platform":"android","deviceType":"phone","model":"Pixel 7","os":"Android","osVersion":"14","appVersion":"3.34.0","build":"123","environment":"develop","backendEnvironment":"develop","locale":"ru-RU"}
+      {"platform":"android","deviceType":"phone","model":"Pixel 7","os":"Android","osVersion":"17","appVersion":"3.34.0","build":"123","environment":"develop","backendEnvironment":"develop","locale":"ru-RU"}
     ],
     "steps":["Открыть проект с синим цветом","Изменить только имя","Сохранить и открыть проект снова"],
     "expected":"Цвет остался синим.", "actual":"Цвет стал серым.",

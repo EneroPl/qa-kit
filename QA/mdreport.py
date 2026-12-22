@@ -426,6 +426,22 @@ def report(payload,platforms=None):
         checks.append(dict(check,id=c['id'],cells=c['cells']))
     review,issues,result['retests']=evaluate(facts,platforms,checked)
     result['recap']=dict(decision=decision(facts,review,checks))
+    # The bot accepts custom cell keys but only knows the Android family for
+    # indexed retests on 17. Keep the local version gate above, then use its wire format.
+    for entry in result['retests']:
+        if entry['platform']=='a17':
+            entry['platform']='android'
+            entry['note']=' · '.join(filter(None,('Android 17',entry.get('note'))))
+    # A separately tested physical phone may already occupy the generic column.
+    generic=any('android' in check['cells'] for check in checks)
+    for check in checks:
+        cells=check['cells']
+        if 'a17' in cells:
+            cell=cells['a17']
+            if not generic:
+                cells['android']=cells.pop('a17')
+            if cell.get('detail'):
+                cell['detail']='Android 17 · '+cell['detail']
     if note:
         result['context']='\n'.join(filter(None,(result.get('context'),'Пояснение к проверке — '+note)))
     for group,prefix in [('issues','B'),('questions','Q')]:

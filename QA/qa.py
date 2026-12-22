@@ -11,10 +11,12 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
-CLIENTS = {'pc':'ПК','mobile':'Мобильный веб','a14':'Android 14','a16':'Android 16'}
+ANDROID_VERSIONS = {'a14':'14','a16':'16','a17':'17'}
+CLIENTS = {'pc':'ПК','mobile':'Мобильный веб',
+           **{key:'Android '+v for key,v in ANDROID_VERSIONS.items()}}
 PLATFORMS = {**CLIENTS,'backend':'Бэкенд','ios':'iOS','android':'Android'}
 STATUSES = ['Исправлен','Повторяется','Частично исправлен','Повторно открыт','Не проверен','Заблокирован']
-ANDROID = {'a14','a16','android'}
+ANDROID = {*ANDROID_VERSIONS,'android'}
 
 
 class Problem(ValueError):

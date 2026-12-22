@@ -314,20 +314,23 @@ def exercise():
         assert len(s.calls)==requests
         dev=deepcopy(request)
         dev['featureDevelopment']=True
-        dev['checks'][0]['cells']={p:dict(status='pass',detail='Синий') for p in ('pc','a14')}
+        dev['checks'][0]['cells']={p:dict(status='pass',detail='Синий') for p in ('pc','a17')}
         dev['recap']={'decision':'После исправления цвет сохраняется.'}
         dev['issues'][0].update(foundDuringDevelopment=True,developmentFix='Сохранили цвет.',
                                 attachments=[dict(file='one.jpg',device='android',label='До'),
                                              dict(file='two.mp4',device='android',label='После')])
         dev['questions']=[]
         dev['retests']=[dict(bug='B-01',platform=p,build='42',note='Цвет синий',status='Исправлен',
-                             conditionMet=True,expectedMet=True) for p in ('pc','a14')]
+                             conditionMet=True,expectedMet=True) for p in ('pc','a17')]
         previous=s.row
         assert run_cli(['send','--media-stdin'],hub.media_input(dev,s.files))[0]['saved']
         item=hub.item(c,s.id,'B-01')
         assert item['foundDuringDevelopment'] and item['fixedDuringDevelopment']
         assert item['actual']==dev['issues'][0]['actual'] and len(s.saved[s.keys[-1]]['retests'])==2
         assert [row['systemIndex'] for row in s.saved[s.keys[-1]]['retests']]==[0,1]
+        android=s.saved[s.keys[-1]]['retests'][1]
+        assert android['platform']=='android' and 'Android 17' in android['note']
+        assert item['systems'][1]['osVersion']=='17'
         assert [a['label'] for a in item['attachments']]==['До','После']
         assert run_cli(['find',s.id,'--platform','android'])[0][0]['fixedDuringDevelopment']
         s.row=previous
@@ -351,7 +354,7 @@ def exercise():
     s.image+=b'changed'
     reject(hub.download,c,s.id,'B-01',s.filename)
     doc=hub.document(c,s.id,'report.json')
-    for criteria in [{'model':'Pixel 7','osVersion':'14'},{'platform':'pc','os':'Windows'}]:
+    for criteria in [{'model':'Pixel 7','osVersion':'17'},{'platform':'pc','os':'Windows'}]:
         assert history.select(doc,criteria)[0]['id']=='B-01'
     assert not history.select(doc,{'model':'Pixel 7','os':'Windows'})
     s.status=503

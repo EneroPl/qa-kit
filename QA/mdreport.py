@@ -394,7 +394,186 @@ def rows(obj,name):
     return data
 
 
-def report(payload,platforms=None,*,retained=()):
+# Only reproduction instructions go into the bot's release checklist. Never copy
+# arbitrary report sections, decisions, evidence, build metadata or retest notes.
+_INTERNAL = re.compile(
+    r'(?i)\b(?:stage|canary|develop|staging|dev|prod|localhost|qa[\s_-]*(?:bot|kit|hub))\b|'
+    r'\b(?:ветк[аеуи]|стенде?|окружени[еяи]|сборк[аеуи]|прогон[ае]?|ретест[ае]?|branch|build)\b|'
+    r'\bv\d+(?:\.\d+)*\b|\b(?!\d+\b)[0-9a-f]{8,40}\b|[a-z]+://|www\.|<[^>]+>|[\x00-\x08\x0b-\x1f]')
+_CASE_LABELS={'pc':'ПК','web':'Браузер','mobile':'Мобильный браузер','app':'Приложение',
+              'android':'Android','ios':'iOS','backend':'API'}
+
+
+def case_text(value,limit=4000):
+    if not isinstance(value,str) or history.SENSITIVE.search(value) or re.search(r'[\ud800-\udfff]',value):
+        return ''
+    value=one(value)
+    return value if len(value.encode('utf-16-le'))<=limit*2 and not _INTERNAL.search(value) else ''
+
+
+def case_steps(value):
+    if isinstance(value,str):
+        value=[s for s in value.splitlines() if s.strip()]
+    if not isinstance(value,list) or not 1<=len(value)<=50:
+        return []
+    steps=[re.sub(r'^(?:\d+[.)]|[-*])\s+','',case_text(s,1000)) for s in value]
+    return steps if all(steps) else []
+
+
+def task_cases(report,facts,sources):
+    """Keep a curated five on a supplement. Otherwise select complete distinct checks."""
+    if facts.get('mode') in ('bug','regression','quick'):
+        return {}
+    checks={c['id']:c for c in report['checks']}
+    order=facts.get('caseIds')
+    saved={}
+    for doc in reversed(sources):
+        block=doc.get('testCases')
+        if isinstance(block,dict) and isinstance(block.get('cases'),list) and len(block['cases'])==5:
+            saved=block
+            break
+    if saved and order is None:
+        candidates=saved['cases']
+    else:
+        if order is not None and (not isinstance(order,list) or len(order)!=5 or
+                                  not all(isinstance(k,str) and k in checks for k in order)):
+            return {}
+        candidates=[]
+        plan={p['id']:p for p in facts.get('plan',[])}
+        for key in order if order is not None else checks:
+            c=checks[key]
+            if not any(cell['status'] in ('pass','fail','partial') for cell in c['cells'].values()):
+                continue
+            spec=plan.get(key,{})
+            candidates.append(dict(id=key,title=c['name'],steps=c.get('actions'),expected=c.get('expected'),
+                                   role=c.get('role') or spec.get('role'),
+                                   precondition=c.get('precondition') or spec.get('precondition')))
+    selected=[]
+    for row in candidates:
+        if not isinstance(row,dict) or not isinstance(row.get('id'),str) or row['id'] not in checks:
+            continue
+        title=case_text(row.get('title'),500)
+        steps=case_steps(row.get('steps'))
+        expected=case_text(row.get('expected'))
+        if not title or not steps or not expected:
+            continue
+        prefix=[case_text(row[k]) for k in ('role','precondition') if row.get(k)]
+        if not all(prefix):
+            continue
+        if any(c['id']==row['id'] or c['title'].casefold()==title.casefold() or
+               (' '.join([*c['steps'],c['expected']]).casefold()==' '.join([*steps,expected]).casefold()
+                and conditions==prefix)
+               for c,conditions in selected):
+            continue
+        selected.append((dict(id=row['id'],title=title,steps=steps,expected=expected),prefix))
+        if len(selected)==5:
+            break
+    if len(selected)!=5:
+        return {}
+    common=[s for s in selected[0][1] if all(s in conditions for _,conditions in selected)]
+    prep=case_text(facts.get('casePreparation',saved.get('preparation',' '.join(common))))
+    if not prep and 'casePreparation' in facts:
+        return {}
+    distinct=set()
+    for c,conditions in selected:
+        extra=[s for s in conditions if s not in prep]
+        if extra:
+            c['steps'][:0]=[s if s.endswith(('.','?','!')) else s+'.' for s in extra]
+        distinct.add(' '.join([*c['steps'],c['expected']]).lower())
+    if len(distinct)!=5:
+        return {}
+    result=dict(cases=[c for c,_ in selected])
+    if prep:
+        result['preparation']=prep
+    return result
+
+
+def bug_case(issue,original):
+    """Use original observations only, including platform-specific differences."""
+    name=case_text(issue.get('title'),500)
+    number=issue.get('planfixId')
+    if not name or name!=case_text(original.get('title'),500) or re.fullmatch(
+            r'\[?(?:bug|баг|дефект)[\s:._\]-]*',name,re.I):
+        return None
+    if original.get('planfixId') and str(original['planfixId'])!=number:
+        return None
+    variants=original.get('variants') or {}
+    devices=set(original.get('platforms') or [])
+    if devices & {'android','ios'}:
+        devices.add('app')
+    if devices & {'pc','mobile'}:
+        devices.add('web')
+    common=variants.get('all',{})
+    def parts(field,convert):
+        base=convert(common.get(field) or original.get(field))
+        values=[base] if base else []
+        if not base and (common.get(field) or original.get(field)):
+            return []
+        for device,label in _CASE_LABELS.items():
+            if device not in devices:
+                continue
+            raw=variants.get(device,{}).get(field)
+            if not raw:
+                continue
+            specific=convert(raw)
+            if not specific:
+                return []
+            if specific!=base:
+                if isinstance(specific,list):
+                    values.append([label+' — '+s for s in specific])
+                else:
+                    values.append(label+' — '+specific)
+        return values
+    steps=[s for group in parts('steps',case_steps) for s in group]
+    actual=' '.join(parts('actual',case_text))
+    expected=' '.join(parts('expected',case_text))
+    if (not steps or len(steps)>100 or not actual or not expected or
+            re.fullmatch(r'(?i)(исправлен[ао]?|не повторяется|не воспроизводится|пройдено|pass|fixed)[.!]?',actual)
+            or max(len(text.encode('utf-16-le')) for text in (actual,expected))>16000):
+        return None
+    entry=dict(issueId=issue['id'],title=name,steps=steps,expected=expected,actual=actual)
+    if number:
+        entry['planfixId']=number
+    return entry
+
+
+def release_cases(report,facts,sources):
+    """Build additional JSON for /test_cases without rendering or persisting Markdown."""
+    private={report.get(k) for k in ('branch','frontend','backend')}
+    private.update(s.get('branch') for b in report['issues'] for s in b.get('systems',[]))
+    private={v.casefold() for v in private if isinstance(v,str) and len(v)>=4 and not v.isdecimal()}
+    def contains_internal_text(entry):
+        values=[*entry['steps'],entry['title'],entry['expected'],entry.get('actual','')]
+        return any(key in text.casefold() for key in private for text in values)
+
+    material=task_cases(report,facts,sources)
+    if (any(key in material.get('preparation','').casefold() for key in private)
+            or any(contains_internal_text(c) for c in material.get('cases',[]))):
+        material={}
+    originals={}
+    for doc in sources:
+        saved=doc.get('testCases') or {}
+        by_id={b['issueId']:b for b in rows(saved,'bugs') if isinstance(b.get('issueId'),str)}
+        for b in doc['items']:
+            if b.get('kind')=='bug':
+                originals.setdefault(b['id'],by_id.get(b['id'],b))
+    bugs=[]
+    for issue,raw in zip(report['issues'],facts.get('issues',[])):
+        if raw.get('confirmed') is False:
+            continue
+        if issue.get('planfixId') and issue['planfixId']==report.get('task'):
+            continue
+        source=originals.get(issue['id'],issue)
+        entry=bug_case(issue,source)
+        if entry and not contains_internal_text(entry):
+            bugs.append(entry)
+    # Explicitly exclude ineligible material from the bot's legacy auto-extraction.
+    if bugs or (not material and (report['issues'] or len(report['checks'])==5)):
+        material['bugs']=bugs
+    return material
+
+
+def report(payload,platforms=None,*,retained=(),sources=()):
     """Convert explicitly supplied facts to the bot schema, without writing a document."""
     facts=payload.get('facts',payload)
     need(isinstance(facts,dict),'Нужны факты проверки.')
@@ -491,6 +670,9 @@ def report(payload,platforms=None,*,retained=()):
                      'Проверьте имя и устройство вложения.')
                 item.setdefault('attachments',[]).append(attachment)
             output.append(item)
+    materials=release_cases(result,facts,sources)
+    if materials:
+        result['testCases']=materials
     return result
 
 

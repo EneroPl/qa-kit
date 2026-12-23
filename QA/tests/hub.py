@@ -322,6 +322,115 @@ def exercise_supplements(run_cli,c):
     s.files=prior
 
 
+def exercise_cases(run_cli,c):
+    """Two training tasks. All POSTs go to this test's loopback server."""
+    def scenario(n):
+        return dict(id=f'C-{n}',name=f'Смена цвета {n}',actions=[f'Выберите цвет {n}.','Сохраните.'],
+                    expected=f'Виден цвет {n}.',cells={'pc':{'status':'pass','detail':'Цвет виден.'}})
+    task=dict(task='901',release='800',title='Палитра',branch='canary',frontend='build-45',
+              backend='test-server',casePreparation='Подготовьте пустую палитру.',
+              checks=[scenario(n) for n in range(1,7)])
+    def send(data,files=None):
+        command=['send']+(['--media-stdin'] if files else [])
+        raw=hub.media_input(data,files) if files else hub.packed(data)
+        before=len(s.keys)
+        result,_,err=run_cli(command,raw)
+        assert not err and result['saved'] and len(s.keys)==before+1
+        return s.saved[s.keys[-1]],result
+
+    pristine=deepcopy(task)
+    sent,_=send(task)
+    assert pristine==task
+    cards=sent['testCases']
+    assert set(cards)=={'preparation','cases'} and len(cards['cases'])==5
+    assert cards['cases'][0]==dict(id='C-1',title='Смена цвета 1',
+                                   steps=task['checks'][0]['actions'],expected='Виден цвет 1.')
+    assert cards['preparation']==task['casePreparation']
+    assert sent['checks']==task['checks'] and sent['branch']=='canary'
+    selected=['C-6','C-4','C-3','C-2','C-1']
+    first=dict(id='B1',title='Пропал цвет',actual='Цвет исчезал.',expected='Цвет сохраняется.',
+               criterion='C-1',platforms=['pc'],steps='1. Выберите цвет.\n2. Сохраните.',
+               environment='canary',variants={'ios':dict(steps=['Непроверенная платформа'])})
+    second=dict(id='B2',title='Обрезано имя',planfixId=905,steps=['Введите длинное имя.'],
+                platforms=['pc','android'],actual='Имя обрезано.',expected='Имя видно целиком.',
+                variants={'android':dict(steps=['Откройте при 360 px.'],actual='Не виден край.')})
+    two=dict(task,task='902',caseIds=selected,issues=[first,second],questions=[
+        dict(id='Q1',text='Какой допустимый цвет?',to='design',reason='Требование неоднозначно.')])
+    sent,_=send(two)
+    bundle=sent['testCases']
+    assert [r['id'] for r in bundle['cases']]==selected
+    a,b=bundle['bugs']
+    assert a==dict(issueId='B1',title=first['title'],steps=['Выберите цвет.','Сохраните.'],
+                   expected=first['expected'],actual=first['actual'])
+    assert b['planfixId']=='905' and b['issueId']=='B2' and '360 px' in b['steps'][-1]
+    assert 'Не виден край.' in b['actual'] and 'Непроверенная платформа' not in str(bundle)
+    assert not any(k in str(bundle) for k in ('canary','test-server','build-45','Q1','systems'))
+    assert len(sent['questions'])==1 and len(sent['checks'])==6
+
+    # The same content is present in multipart. Supplying a later Planfix ID
+    # never changes the local issue ID, steps or original observation.
+    linked=deepcopy(two)
+    linked['issues'][0].update(planfixId='904',attachments=[
+        dict(file='one.jpg',device='pc'),dict(file='two.mp4',device='pc')])
+    multipart,_=send(linked,s.files)
+    assert multipart['testCases']==dict(bundle,bugs=[dict(a,planfixId='904'),b])
+    assert len(multipart['issues'][0]['attachments'])==2
+    assert 'cases' not in hub.md.report(dict(two,mode='bug'))['testCases']
+    assert 'cases' not in hub.md.report(dict(two,mode='regression'))['testCases']
+    for edit in (dict(caseIds=['C-1']*5),dict(checks=task['checks'][:4]),
+                 dict(casePreparation='Запустите canary.'),dict(caseIds=['C-1']*4+['unknown'])):
+        incomplete,result=send(dict(task,**edit))
+        assert result['caseWarning'] and not incomplete.get('testCases',{}).get('cases')
+    duplicate=deepcopy(task['checks'][:5])
+    duplicate[-1].update(actions=duplicate[0]['actions'],expected=duplicate[0]['expected'])
+    assert not hub.md.report(dict(task,checks=duplicate)).get('testCases',{}).get('cases')
+    duplicate.append(scenario(6))
+    duplicate[4]['actions']=[step.upper() for step in duplicate[4]['actions']]
+    assert hub.md.report(dict(task,checks=duplicate))['testCases']['cases'][-1]['id']=='C-6'
+    blocked=deepcopy(task['checks'][:5])
+    blocked[0]['cells']={'pc':'blocked'}
+    assert not hub.md.report(dict(task,checks=blocked))['testCases'].get('cases')
+    assert not hub.md.report(dict(task,casePreparation='Возьмите test-server.')).get('testCases',{}).get('cases')
+    for invalid in (dict(steps=[]),dict(actual='',summary='Пересказ'),dict(confirmed=False),
+                    dict(planfixId='901'),dict(actual='Исправлен.'),dict(steps=['Открыть build-45.']),
+                    dict(expected='Требуется сборка 21.')):
+        report=hub.md.report(dict(task,issues=[dict(first,**invalid)]))
+        assert not report['testCases'].get('bugs') and len(report['issues'])==1
+    bare,notice=send(dict(task,issues=[dict(first,steps=[])]))
+    assert 'B1' in notice['caseWarning'] and not bare['testCases'].get('bugs')
+
+    # Additional materials must not invalidate a report close to the JSON limit.
+    limit=len(hub.packed({k:v for k,v in hub.md.report(task).items() if k!='testCases'}))
+    with patch.object(hub.md,'LIMIT',limit):
+        only,result=send(task)
+        assert result['caseWarning'] and 'testCases' not in only and only['checks']==task['checks']
+
+    base=dict(task='902',rid='800',tag='test.1',id='a'*32,branch=task['branch'],frontend=task['frontend'],
+        backend=task['backend'],date='2026-01-04T00:00:00.000Z',checks=sent['checks'],
+        items=[dict(bug,kind='bug') for bug in sent['issues']],decision='Нужна доработка.',
+        testCases=bundle,retests=[])
+    s.docs={base['id']:base}
+    s.images={}
+    more=dict(facts=dict(task='902',release='800',mode='supplement',branch=task['branch'],
+        frontend=task['frontend'],backend=task['backend'],checks=[scenario(7)],
+        issues=[dict(first,planfixId='904')]))
+    preview,_,err=run_cli(['preview'],hub.packed(more))
+    assert not err and preview['review'] and preview['testCases']==dict(ids=selected,bugs=['B1','B2'])
+    more['continuation']=dict(review=preview['review'])
+    combined,_=send(more)
+    assert len(combined['checks'])==7
+    assert combined['testCases']==multipart['testCases']
+    assert combined['issues'][0]['planfixId']=='904'
+    # A retest fact is not the original manifestation.
+    retest=deepcopy(combined)
+    retest['issues'][0]['actual']='Теперь цвет сохраняется.'
+    assert hub.md.release_cases(retest,retest,[base])['bugs'][0]['actual']==first['actual']
+    wrong=deepcopy(base)
+    wrong['testCases']['bugs'][0]['title']='Другой баг'
+    assert [r['issueId'] for r in hub.md.release_cases(retest,retest,[wrong])['bugs']]==['B2']
+    del s.docs,s.images
+
+
 def exercise():
     c=hub.Client(s.url)
     def send(data,files=None):
@@ -479,6 +588,8 @@ def exercise():
         assert run_cli(['send','--media-stdin'],hub.media_input(dev,s.files))[0]['saved']
         item=hub.item(c,s.id,'B-01')
         assert item['foundDuringDevelopment'] and item['fixedDuringDevelopment']
+        prepared,=s.saved[s.keys[-1]]['testCases']['bugs']
+        assert prepared['actual']==dev['issues'][0]['actual'] and 'Цвет синий' not in str(prepared)
         assert item['actual']==dev['issues'][0]['actual'] and len(s.saved[s.keys[-1]]['retests'])==2
         assert [row['systemIndex'] for row in s.saved[s.keys[-1]]['retests']]==[0,1]
         android=s.saved[s.keys[-1]]['retests'][1]
@@ -533,6 +644,8 @@ def exercise():
     assert s.calls.count('/api/pair')==3
     s.link=s.url+'/open#'+secrets.token_urlsafe(24)
     s.status=None
+    with patch.object(hub,'open_browser'):
+        exercise_cases(run_cli,c)
     exercise_supplements(run_cli,c)
     assert not list(Path.cwd().iterdir())
 
@@ -554,3 +667,4 @@ with ThreadingHTTPServer(('127.0.0.1',0),Bot) as server,tempfile.TemporaryDirect
         worker.join()
 print('OK: isolated QA Bot, pairing, revoked credentials, JSON, multipart, idempotency, receipt, open, filters, media integrity, backup')
 print('OK: 10 + SPAN-09, full report, 10 original attachments, previous supplements, gaps, status and duplicate protection')
+print('OK: release cases, late bug registration, original failures, five checks, supplement, JSON and media')

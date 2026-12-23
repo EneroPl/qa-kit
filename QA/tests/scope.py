@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -349,3 +350,75 @@ for part in (pc,cell):
     assert md.coverage(both,full)['verdict']=='fix'
     part.update(status='pass')
 print('OK: platform and acceptance scope, systems, two devices, no inferred iOS, questions excluded, fullstack')
+
+# Only the user-selected emulator. Reject unconfirmed versions without a fallback.
+with patch.object(diagnostics,'android_tool',return_value='adb'), \
+     patch.object(diagnostics.subprocess,'check_output',side_effect=[
+         diagnostics.subprocess.TimeoutExpired('adb',1),b'\n17\n37\n',b'1\r\n17\r\n37\r\n',
+         b'1\n16\n36\n',b'1\n17\n36\n',b'1\n16\n36\n']) as read, patch('time.sleep') as sleep:
+    reject(diagnostics.android_ready,'phone','a17',10)
+    reject(diagnostics.android_ready,'emulator-5554','a17',0)
+    assert not read.called
+    emulator='emulator-5554'
+    assert diagnostics.android_ready(emulator,'a17',10)==dict(booted=True,android='17',api='37',polls=3)
+    assert sleep.call_count==2
+    reject(diagnostics.android_ready,emulator,'a17',10)
+    reject(diagnostics.android_ready,emulator,'a17',10)
+    assert diagnostics.android_ready(emulator,'a16',10)['api']=='36'
+    assert all(c.args[0][:4]==['adb','-s',emulator,'shell'] for c in read.call_args_list)
+with patch.object(diagnostics,'android_tool',return_value='adb'), \
+     patch.object(diagnostics.subprocess,'check_output',return_value=b'0\n17\n37\n') as read, \
+     patch('time.monotonic',side_effect=[0,0,1,1]), patch('time.sleep'):
+    reject(diagnostics.android_ready,emulator,'a17',1)
+    assert read.call_count==1
+print('OK: isolated Android readiness, OS and API, bounded polling, no fallback')
+
+def timing_checks(root):
+    (root/'qa-acceptance').mkdir()
+    (root/'qa-acceptance'/'VERSION').write_text('2.7.0','ascii')
+    def event(ms,key,*actions,clients=None):
+        with patch('time.perf_counter_ns',return_value=(1000+ms)*1_000_000):
+            return diagnostics.timing(key,list(actions),clients,root=root)
+    assert event(0,'recent')==[] and not (root/'.qa-kit').exists()
+    reject(event,0,'start','unknown')
+    first=event(0,'start','full')['run']
+    second=event(0,'start','bug',clients='pc')['run']
+    event(0,first,'pc')
+    event(4000,first,'+tests')
+    event(8000,first,'pc:done')
+    reject(event,8001,first,'finish:done')
+    reject(event,8001,first,'+tests')
+    reject(event,8001,first,'tests:done','unexpected-text')
+    assert event(8100,first,'show')['outcomes']['active']==1
+    event(10000,first,'tests:done')
+    reject(event,10000,first,'finish:done')
+    result=event(10000,first,'finish:done',clients='pc,mobile')
+    assert result['durationMs']==10000 and result['parallelMs']==4000
+    assert result['stageMs']==dict(analysis=0,pc=8000,tests=6000)
+    assert result['endedUtcMs']-result['startedUtcMs']==10000 and not result['unattributedMs']
+    assert result['platforms']==['pc','mobile'] and result['version']=='2.7.0'
+    reject(event,12000,first,'cleanup')
+    saved=event(12000,first,'show')
+    assert saved['spans'][-1]==dict(stage='tests',startMs=4000,endMs=10000,durationMs=6000,result='done')
+    # Three parallel operations, two retries, a brief interruption and cleanup.
+    event(50,second,'+user','+tool')
+    event(100,second,'user:done','tool:done','boot','+emulator')
+    event(200,second,'login')
+    event(300,second,'scenarios','+retry')
+    event(330,second,'retry:failed','+retry','+reconnect')
+    event(350,second,'retry:done','reconnect:done','emulator:blocked','cleanup')
+    result=event(400,second,'finish:blocked',clients='pc,a17')
+    assert result['counts']['retry']==2 and result['stageMs']['retry']==50
+    assert result['stageMs']['reconnect']==20 and result['stageMs']['user']==50
+    assert result['parallelMs']==300 and result['outcomes']['blocked']==2
+    assert result['mode']=='bug' and result['durationMs']==400 and not result['unattributedMs']
+    assert event(15000,first,'show')==saved and len(event(0,'recent'))==2
+    for mode in ('quick','supplement','regression'):
+        key=event(0,'start',mode)['run']
+        event(10,key,'+user')
+        assert event(20,key,'finish:cancelled')['outcomes']=={'cancelled':2}
+    assert b'unexpected-text' not in (root/'.qa-kit'/'timing.sqlite3').read_bytes()
+
+with tempfile.TemporaryDirectory() as tmp:
+    timing_checks(Path(tmp).resolve())
+print('OK: timing, overlap, restart, concurrent runs, atomic errors, retries and no payloads')

@@ -11,7 +11,7 @@ import socket
 import subprocess
 import sys
 
-from qa import ANDROID
+from qa import ANDROID, ROOT, inline, need, platform_scope
 
 
 def checkout_state(base):
@@ -60,6 +60,38 @@ def android_tools(sdk=None):
     return {'adb': bool(android_tool(sdk,'platform-tools','adb')),
             'emulator': bool(android_tool(sdk,'emulator','emulator')),
             'java': bool(shutil.which('java')), 'device': 'не проверялось'}
+
+
+def android_ready(emulator, platform, timeout, sdk=None):
+    """Read only the selected emulator. Do not list, start or change devices."""
+    import time
+    from qa import ANDROID_VERSIONS, Problem
+    apis = {'a14':'34', 'a16':'36', 'a17':'37'}
+    need(platform in apis and re.fullmatch(r'emulator-\d{1,5}',emulator)
+         and 1<=timeout<=300, 'Проверьте эмулятор, платформу и тайм-аут.')
+    adb=android_tool(sdk,'platform-tools','adb')
+    need(adb,'ADB недоступен. Проверьте SDK.')
+    # A single read-only shell round trip for all three properties.
+    cmd=[adb,'-s',emulator,'shell',
+         'getprop sys.boot_completed; getprop ro.build.version.release; getprop ro.build.version.sdk']
+    deadline=time.monotonic()+timeout
+    attempts=0
+    reason='нет связи с ADB'
+    while (remaining:=deadline-time.monotonic())>0:
+        attempts+=1
+        try:
+            raw=subprocess.check_output(cmd,stderr=subprocess.DEVNULL,timeout=min(remaining,5))
+        except subprocess.SubprocessError:
+            reason='нет ответа ADB'
+        else:
+            values=raw.decode('ascii',errors='replace').splitlines()
+            reason='загрузка не завершена'
+            if len(values)==3 and values[0]=='1':
+                need(values[1:]==[ANDROID_VERSIONS[platform],apis[platform]],
+                     'Версия Android или API не соответствует выбранной платформе.')
+                return dict(booted=True,android=values[1],api=values[2],polls=attempts)
+        time.sleep(max(0,min(1,deadline-time.monotonic())))
+    raise Problem(f'Эмулятор не готов за {timeout} с, {reason}. Запросов — {attempts}.')
 
 
 def device_candidates(platforms,sdk=None):
@@ -211,3 +243,170 @@ def test_summary(doc, *, exit_code=None,expected=None):
     return {**comparison,'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],'executed':executed,
             'failed': doc['numFailedTests'], 'skipped': skipped, 'expected':expected,
             'failedSuites':failed_suites,'firstFailures':failures[:5],'exitCode':exit_code,'complete':complete}
+
+
+# Only local elapsed times and a closed vocabulary. No commands, paths or test data.
+MODES = {'full','quick','bug','supplement','regression'}
+STAGES = {
+    'analysis','design','build','api','data','lint','types','tests','pc','mobile','backend',
+    'physical','emulator','ios','boot','login','webview','scenarios','reconnect',
+    'verify','cleanup','report','send','user','tool','retry'
+}
+OUTCOMES = {'done','failed','blocked','skipped','cancelled'}
+
+
+def timing_summary(rows, elapsed):
+    """Intervals are half-open, measured in ms from start. Do not add concurrent spans."""
+    stages = {}
+    events = Counter()
+    spans = []
+    for name, begin, end, result in rows:
+        stop = elapsed if end is None else end
+        duration = stop - begin
+        stages[name] = stages.get(name, 0) + duration
+        events[begin] += 1
+        events[stop] -= 1
+        spans.append(dict(stage=name, startMs=begin, endMs=end, durationMs=duration, result=result))
+    active = previous = parallel = uncovered = 0
+    for instant in sorted(events):
+        if active > 1:
+            parallel += instant - previous
+        elif not active:
+            uncovered += instant - previous
+        active += events[instant]
+        previous = instant
+    return dict(durationMs=elapsed, parallelMs=parallel, unattributedMs=uncovered+elapsed-previous,
+                stageMs=stages, counts=dict(Counter(s['stage'] for s in spans)),
+                outcomes=dict(Counter(s['result'] or 'active' for s in spans)), spans=spans)
+
+
+def timing(run, actions, platforms=None, *, root=ROOT):
+    """One atomic transition per call, also usable by local scenario drivers."""
+    from contextlib import closing
+    import secrets
+    import sqlite3
+    import time
+    from qa import Problem
+
+    start = run == 'start'
+    if start:
+        need(len(actions)==1 and actions[0] in MODES, 'Укажите режим проверки.')
+    elif run == 'recent':
+        need(not actions and not platforms, 'Используйте time recent без параметров.')
+    else:
+        need(re.fullmatch('[0-9a-f]{16}',run) and actions, 'Нужны ID прогона и действие.')
+    clients = platform_scope(platforms) if platforms is not None else None
+    folder = root/'.qa-kit'
+    path = folder/'timing.sqlite3'
+    need(not folder.is_symlink() and not path.is_symlink() and path.resolve().parent.parent==root.resolve(),
+         'Недопустимый путь хронометража.')
+    if start:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    elif not path.is_file():
+        if run=='recent':
+            return []
+        raise Problem('Прогон не найден.')
+    try:
+        with closing(sqlite3.connect(path,timeout=5)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if start:
+                db.execute('''CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY, version TEXT, mode TEXT, platforms TEXT,
+                    started INTEGER, clock INTEGER, elapsed INTEGER, result TEXT)''')
+                db.execute('''CREATE TABLE IF NOT EXISTS spans (
+                    run TEXT, stage TEXT, main INTEGER, begin INTEGER, end INTEGER, result TEXT)''')
+                db.execute('CREATE INDEX IF NOT EXISTS by_run ON spans(run,end)')
+                run = secrets.token_hex(8)
+                version = (root/'qa-acceptance'/'VERSION').read_text('ascii').strip()
+                need(re.fullmatch(r'\d+\.\d+\.\d+',version),'Не определена версия QA Kit.')
+                db.execute('INSERT INTO runs VALUES(?,?,?,?,?,?,NULL,NULL)',
+                           (run,version,actions[0],','.join(clients or []),
+                            time.time_ns()//1_000_000,time.perf_counter_ns()//1_000_000))
+                db.execute("INSERT INTO spans VALUES(?, 'analysis',1,0,NULL,NULL)",(run,))
+                return {'run':run}
+            if run=='recent':
+                return [dict(run=i,version=v,mode=m,platforms=p.split(',') if p else [],
+                             startedUtcMs=s,durationMs=d,result=r)
+                        for i,v,m,p,s,d,r in db.execute('''SELECT id,version,mode,platforms,started,elapsed,result
+                                                           FROM runs ORDER BY rowid DESC LIMIT 20''')]
+            row = db.execute('SELECT version,mode,platforms,started,clock,elapsed,result FROM runs WHERE id=?',
+                             (run,)).fetchone()
+            need(row, 'Прогон не найден.')
+            version,mode,scope,started,clock,elapsed,outcome = row
+            inspect = actions==['show']
+            need(not inspect or platforms is None, 'Просмотр не меняет охват.')
+            need(inspect or outcome is None, 'Прогон завершён.')
+            if elapsed is None:
+                elapsed = time.perf_counter_ns()//1_000_000 - clock
+                last = db.execute('SELECT max(coalesce(end,begin)) FROM spans WHERE run=?',(run,)).fetchone()[0]
+                need(elapsed>=last, 'Системный таймер сброшен. Начните отдельный прогон.')
+            if clients:
+                scope=','.join(clients)
+                db.execute('UPDATE runs SET platforms=? WHERE id=?',(scope,run))
+            for index, token in enumerate([] if inspect else actions):
+                name, sep, status = token.partition(':')
+                if name=='finish':
+                    need(status in OUTCOMES and index==len(actions)-1, 'Укажите результат в конце команды.')
+                    need(scope or status=='cancelled', 'Укажите охват через --platforms.')
+                    if status!='cancelled':
+                        need(not db.execute('SELECT 1 FROM spans WHERE run=? AND end IS NULL AND main=0',
+                                            (run,)).fetchone(), 'Сначала завершите параллельные этапы.')
+                    db.execute('UPDATE spans SET end=?,result=? WHERE run=? AND end IS NULL',(elapsed,status,run))
+                    db.execute('UPDATE runs SET elapsed=?,result=? WHERE id=?',(elapsed,status,run))
+                    outcome=status
+                    break
+                if sep:
+                    need(name in STAGES and status in OUTCOMES, 'Неизвестный этап или результат.')
+                    changed=db.execute('UPDATE spans SET end=?,result=? WHERE run=? AND stage=? AND end IS NULL',
+                                       (elapsed,status,run,name))
+                    need(changed.rowcount==1,'Этап не открыт.')
+                    continue
+                main = not name.startswith('+')
+                name = name.removeprefix('+')
+                need(name in STAGES, 'Неизвестный этап.')
+                need(not db.execute('SELECT 1 FROM spans WHERE run=? AND stage=? AND end IS NULL',
+                                    (run,name)).fetchone(), 'Этап уже открыт.')
+                if main:
+                    db.execute("UPDATE spans SET end=?,result='done' WHERE run=? AND main=1 AND end IS NULL",
+                               (elapsed,run))
+                db.execute('INSERT INTO spans VALUES(?,?,?,?,NULL,NULL)',(run,name,main,elapsed))
+            if not inspect and not outcome:
+                return {'run':run}
+            rows=db.execute('SELECT stage,begin,end,result FROM spans WHERE run=? ORDER BY rowid',(run,))
+            summary=timing_summary(rows,elapsed)
+            if not inspect:
+                del summary['spans']
+            return dict(run=run,version=version,mode=mode,platforms=scope.split(',') if scope else [],
+                        startedUtcMs=started,endedUtcMs=started+elapsed if outcome else None,
+                        result=outcome,**summary)
+    except sqlite3.Error:
+        raise Problem('Хронометраж недоступен. Состояние других прогонов не меняйте.') from None
+
+
+def timing_cli(args):
+    import argparse
+    parser=argparse.ArgumentParser(prog='qa.py time',description='Локальный хронометраж без данных задач.',
+        epilog='start full | ID build +tests | ID tests:done pc | ID finish:done --platforms pc | ID show | recent')
+    parser.add_argument('run')
+    parser.add_argument('actions',nargs='*')
+    parser.add_argument('--platforms')
+    cut=args.index('--') if '--' in args else len(args)
+    a=parser.parse_args(args[:cut])
+    if cut==len(args):
+        print(inline(timing(a.run,a.actions,a.platforms)))
+        return
+    # Preserve the child's streams, exit code and working directory. Never record argv.
+    need(len(a.actions)==1 and a.actions[0] in STAGES and cut+1<len(args)
+         and re.fullmatch('[0-9a-f]{16}',a.run), 'Нужны ID, этап и команда после --.')
+    stage=a.actions[0]
+    timing(a.run,['+'+stage],a.platforms)
+    result='failed'
+    try:
+        code=subprocess.run(args[cut+1:]).returncode
+        result='done' if code==0 else 'failed'
+    except KeyboardInterrupt:
+        result='cancelled'
+        raise
+    finally:
+        timing(a.run,[stage+':'+result])
+    raise SystemExit(code)

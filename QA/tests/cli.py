@@ -164,6 +164,23 @@ with tempfile.TemporaryDirectory() as tmp:
     assert all(state(home)[file]==value for file,value in start.items())
     print('OK: iOS handoff, host and platform gates, standalone content, partial and empty coverage')
 
+    # Time a child without copying any of its input, output, arguments or task data.
+    before_time=state(home)
+    assert json.loads(invoke('time','recent').stdout)==[] and state(home)==before_time
+    key=json.loads(invoke('time','start','bug').stdout)['run']
+    assert not invoke('time',key,'pc').returncode
+    child=invoke('time',key,'tests','--',sys.executable,'-c',
+                 "import sys;print(sys.stdin.read());sys.exit(7)",'do-not-store',raw=b'private-text')
+    assert child.returncode==7 and child.stdout.strip()==b'private-text'
+    assert invoke('time',key,'+not-a-stage').returncode
+    assert not invoke('time',key,'cleanup').returncode
+    result=json.loads(invoke('time',key,'finish:done','--platforms','pc').stdout)
+    assert result['outcomes']['failed']==1 and result['platforms']==['pc']
+    assert json.loads(invoke('time',key,'show').stdout)['spans'][2]['result']=='failed'
+    contents=(home/'.qa-kit'/'timing.sqlite3').read_bytes()
+    assert not any(s in contents for s in (b'do-not-store',b'private-text',b'not-a-stage'))
+    print('OK: CLI timing across processes, isolated storage and child exit code')
+
 if '--browser' in sys.argv:
     browser()
 print('OK: malformed input rejected, no local data or legacy writes, old transport disabled')

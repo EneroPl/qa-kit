@@ -87,9 +87,18 @@ def main(args=None):
     if args[:1]==['bot']:
         import hub
         return hub.main(args[1:])
+    if args[:1]==['time']:
+        import diagnostics
+        return diagnostics.timing_cli(args[1:])
     parser = argparse.ArgumentParser(description='QA Kit. Команды документов — qa.py bot --help')
     parser.add_argument('--kit-version',action='version',version=(ROOT/'qa-acceptance'/'VERSION').read_text('utf8').strip())
     commands = parser.add_subparsers(dest='command',required=True)
+    commands.add_parser('time',help='Хронометраж прогона и параллельных этапов')
+    ready=commands.add_parser('android-ready',help='Дождаться загрузки выбранного эмулятора и сверить ОС и API')
+    ready.add_argument('--emulator',required=True)
+    ready.add_argument('--platform',choices=ANDROID_VERSIONS,default='a17')
+    ready.add_argument('--timeout',type=int,default=120)
+    ready.add_argument('--sdk',type=Path)
     doctor = commands.add_parser('doctor',help='Диагностика без запуска клиента и записи результатов')
     doctor.add_argument('--platforms',default='auto')
     doctor.add_argument('--no-planfix',action='store_true',help=argparse.SUPPRESS)
@@ -118,7 +127,9 @@ def main(args=None):
     summary.add_argument('--expected-tests',type=int)
     a = parser.parse_args(args)
     import diagnostics
-    if a.command=='ios-handoff':
+    if a.command=='android-ready':
+        print(inline(diagnostics.android_ready(a.emulator,a.platform,a.timeout,a.sdk)))
+    elif a.command=='ios-handoff':
         print(inline(ios_handoff(a)))
     elif a.command=='coverage':
         import mdreport

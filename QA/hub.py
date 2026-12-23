@@ -309,9 +309,14 @@ def read_input(stream,framed):
     return manifest['payload'],files
 
 
+class ReportTooLarge(qa.Problem):
+    pass
+
+
 def encode(report,files):
     raw=packed(report)
-    need(len(raw)<=md.LIMIT,'JSON отчёта превышает 1 МиБ.')
+    if len(raw)>md.LIMIT:
+        raise ReportTooLarge('JSON отчёта превышает 1 МиБ.')
     expected={a['file'] for item in report['issues']+report['questions'] for a in item.get('attachments',[])}
     need(expected==set(files) and len(files)<=24,'Файлы должны совпадать с attachments. Допустимо до 24.')
     fingerprint=hashlib.sha256(raw)
@@ -330,7 +335,8 @@ def encode(report,files):
         header=(f'Content-Disposition: form-data; name="file"; filename="{name}"\r\n'
                 f'Content-Type: {mime}\r\n\r\n').encode()
         size+=len(marker)+len(header)+len(blob)+2
-        need(size+len(marker)+2<=FORM_LIMIT,'Форма превышает 64 МиБ.')
+        if size+len(marker)+2>FORM_LIMIT:
+            raise ReportTooLarge('Форма превышает 64 МиБ.')
         parts.extend((marker,header,blob,b'\r\n'))
     parts.append(('--'+boundary+'--\r\n').encode())
     return b''.join(parts),'multipart/form-data; boundary='+boundary,fingerprint.hexdigest()
@@ -372,8 +378,24 @@ def send(client,payload,files,platforms,*,approved=True):
 
 
 def publish_report(client,payload,report,files,*,strict=False):
+    # Never retry a POST to negotiate optional material. Size is checked locally.
+    facts=payload.get('facts',payload)
+    block=report.get('testCases',{})
+    warnings=[]
+    if ('caseIds' in facts or 'casePreparation' in facts) and not block.get('cases'):
+        warnings.append('Не удалось собрать пять разных кейсов. Проверьте caseIds, условия, шаги и ожидания.')
+    prepared={b['issueId'] for b in block.get('bugs',[])}
+    missing=[b['id'] for b in report['issues'] if b['id'] not in prepared]
+    if missing:
+        warnings.append('Для /test_cases проверьте исходные шаги, результаты и привязку у '+', '.join(missing)+'.')
     try:
-        data,mime,key=encode(report,files)
+        try:
+            data,mime,key=encode(report,files)
+        except ReportTooLarge:
+            if 'testCases' not in report:
+                raise
+            data,mime,key=encode({k:v for k,v in report.items() if k!='testCases'},files)
+            warnings=['Материалы /test_cases превысили лимит. Отправлен только основной отчёт.']
     except qa.Problem as error:
         if strict:
             raise
@@ -393,6 +415,8 @@ def publish_report(client,payload,report,files,*,strict=False):
     except (qa.Problem,OSError) as error:
         return backup(report,str(error) if isinstance(error,qa.Problem) else 'Нет доступа к хранилищу QA Bot.')
     result=confirmation(client,identifier)
+    if warnings:
+        result['caseWarning']=' '.join(warnings)
     try:
         show(client,identifier)
         result['opened']=True
@@ -589,13 +613,21 @@ def supplement(client,payload,files,platforms,*,preview):
     facts,retained,updates,changed=history.combine(sources,fresh,options)
     removed,notes=history.reconcile(facts,sources,updates,options)
     coverage=md.evaluate(facts,None,md.matrix(facts['checks']),retained=retained)[0]
-    report=md.report(facts,retained=retained)
+    for field in ('casePreparation','caseIds'):
+        if field in fresh:
+            facts[field]=fresh[field]
+    report=md.report(facts,retained=retained,sources=sources)
     source_ids=[r['id'] for r in sources]
     stamp=digest(packed([source_ids,report]))
     base=sources[0]
+    materials=report.get('testCases',{})
+    if 'caseIds' in fresh or 'casePreparation' in fresh:
+        changed |= bool(materials.get('cases') and materials!=base.get('testCases'))
     warnings=history.incomplete(sources,facts,coverage,options)
     if preview:
         info=dict(base=base['id'],additions=source_ids[1:],review=None if warnings else stamp,
+                  testCases=dict(ids=[case['id'] for case in materials.get('cases',[])],
+                                 bugs=[case['issueId'] for case in materials.get('bugs',[])]),
                   missing=warnings,checks=len(facts['checks']),
                   issues=len(facts['issues']),files=len(set(remote)|set(media)),coverage=coverage,
                   decision=report['recap']['decision'],context=report.get('context',''),

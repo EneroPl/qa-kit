@@ -63,7 +63,7 @@ def main(folder):
     with patch.object(kit, 'download', side_effect=[b'invalid', binary]):
         fails(kit.fetch)
     paths = ('QA/LOCAL.md', 'QA/.python-path', 'QA/.skill-version', 'QA/tasks/T/history.json',
-             'QA/.qa-kit/hub-url', 'QA/Отчёты/T/T-Report.md', 'QA/regression/hub/T/results.md',
+             'QA/.qa-kit/hub-url', 'QA/.qa-kit/timing.sqlite3', 'QA/Отчёты/T/T-Report.md', 'QA/regression/hub/T/results.md',
              'QA/Отчёты/T/Report-v1.html', 'QA/regression/index.json', 'QA/archive/a', 'QA/tasks/T/evidence/a')
     for name in paths:
         path = root / name

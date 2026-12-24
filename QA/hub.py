@@ -19,6 +19,7 @@ import tempfile
 import urllib.parse
 
 import history
+import journal
 import mdreport as md
 import qa
 from qa import need
@@ -35,6 +36,10 @@ TARGET=r'(?:bug|task)='+NUMBER
 QUEUE=re.compile(re.escape(MISSING)+r'\?limit=(?:[1-9]|10)(?:&after='+NUMBER+r')?(?:&'+TARGET+r')?')
 SUBMIT=re.compile(re.escape(MISSING)+r'(?:\?'+TARGET+r')?')
 MEDIA=r'[a-f0-9]{64}\.(?:png|jpg|gif|webp|mp4|webm)'
+JOURNALS='/api/reports/'+ID+'/journals'
+JOURNAL_QUERY=r'(?:\?case='+md.KEY+r'(?:&platform=[a-z0-9]+)?|\?platform=[a-z0-9]+)?'
+JOURNAL_GET=re.compile(JOURNALS+'(?:/'+journal.RUN+'(?:/reviews)?'+JOURNAL_QUERY+')?')
+JOURNAL_POST=re.compile(JOURNALS+'(?:/'+journal.RUN+'/reviews)?')
 ROUTES=re.compile(r'/api/(?:requests/'+KEY+r'|reports/'+ID+r'/(?:items/'+md.KEY+r'|media/'+MEDIA+r'|report\.md|report\.json|templates\.json))')
 FORM_LIMIT=64*1024**2
 ERRORS={
@@ -159,10 +164,14 @@ class Client:
     def request(self,method,path,data=None,*,mime='application/json',key=None,limit=4*md.LIMIT):
         pairing=path=='/api/pair'
         publishing=method=='POST' and path=='/api/reports'
-        need((method=='GET' and (ROUTES.fullmatch(path) or QUEUE.fullmatch(path) or
+        recording=method=='POST' and JOURNAL_POST.fullmatch(path)
+        need((method=='GET' and (JOURNAL_GET.fullmatch(path) or ROUTES.fullmatch(path) or QUEUE.fullmatch(path) or
                                  re.fullmatch('/api/reports(?:/'+ID+')?',path))) or
-             (method=='POST' and (pairing or publishing or SUBMIT.fullmatch(path) or re.fullmatch('/api/reports/'+ID+'/open',path))),
+             (method=='POST' and (pairing or publishing or recording or SUBMIT.fullmatch(path) or re.fullmatch('/api/reports/'+ID+'/open',path))),
              'Недопустимая команда QA Bot.')
+        if recording:
+            need(journal.matches(journal.RUN,key) and mime=='application/json' and
+                 isinstance(data,bytes) and len(data)<=journal.LIMIT,'Проверьте размер и ключ записи журнала.')
         headers={'Accept':'application/json'}
         if not pairing:
             token=credential(self.origin)
@@ -171,7 +180,7 @@ class Client:
             headers['Authorization']='Bearer '+token
         if data is not None:
             headers['Content-Type']=mime
-        if publishing:
+        if publishing or recording:
             need(key and re.fullmatch(KEY,key),'Проверьте идентификатор отправки.')
             headers['Idempotency-Key']=key
         binary='/media/' in path or path.endswith('/report.md')
@@ -190,7 +199,7 @@ class Client:
                 raise Offline('Не удалось подключиться к QA Bot.') from None
             conn.request(method,path,body=data,headers=headers)
             res=conn.getresponse()
-            if res.status!=(201 if publishing else 200):
+            if res.status not in ((200,201) if recording else (201,) if publishing else (200,)):
                 if 400<=res.status<500 or 300<=res.status<400:
                     raise HTTPError(res.status)
                 raise Uncertain('Нет подтверждения от QA Bot.')
@@ -374,8 +383,16 @@ def send(client,payload,files,platforms,*,approved=True):
     if 'continuation' in payload or payload.get('facts',payload).get('mode')=='supplement':
         return supplement(client,payload,files,platforms,preview=False)
     report=md.publication(payload,platforms)
+    trace=journal.prepare(payload,report)
     result=publish_report(client,payload,report,files)
     result.update(qa.task_handoff(payload.get('facts',payload),report))
+    return with_journal(client,result,trace)
+
+
+def with_journal(client,result,trace):
+    if trace:
+        import journal_io
+        result['journal']=journal_io.deliver(client,trace,result)
     return result
 
 
@@ -632,6 +649,7 @@ def supplement(client,payload,files,platforms,*,preview,handoff=False):
     source_ids=[r['id'] for r in sources]
     stamp=digest(packed([source_ids,report]))
     base=sources[0]
+    trace=journal.prepare(payload,report,base=base['id'])
     materials=report.get('testCases',{})
     if 'caseIds' in fresh or 'casePreparation' in fresh:
         changed |= bool(materials.get('cases') and materials!=base.get('testCases'))
@@ -648,14 +666,17 @@ def supplement(client,payload,files,platforms,*,preview,handoff=False):
                   decision=report['recap']['decision'],context=report.get('context',''),
                   removed=removed,limitations=notes,unchanged=not changed and not removed)
         history.clean(qa.inline(info))
+        if trace:
+            info['journalPreview']=journal.summary(trace)
         if handoff:
             need(not warnings,'Сначала устраните пробелы исходной матрицы в bot preview.')
             info.update(qa.task_handoff(fresh,report,title=base.get('title')))
         return info
     need(not warnings,'Неполные исходные данные. Проверьте missing в bot preview. Публикации не было.')
     if not changed and not removed:
-        return dict(confirmation(client,base['id']),unchanged=True,opened=False,
+        result=dict(confirmation(client,base['id']),unchanged=True,opened=False,
                     **qa.task_handoff(fresh,report,title=base.get('title')))
+        return with_journal(client,result,trace)
     need(options.get('review')==stamp,'Перед отправкой выполните bot preview и сверьте новый состав, ограничения и покрытие.')
     for name,(identifier,mime) in remote.items():
         if name not in media:
@@ -672,7 +693,7 @@ def supplement(client,payload,files,platforms,*,preview,handoff=False):
     need(current==set(index),'Список отчётов изменился. Повторите сверку через bot preview.')
     result=publish_report(client,payload,report,media,strict=True)
     result.update(qa.task_handoff(fresh,report,title=base.get('title')))
-    return result
+    return with_journal(client,result,trace)
 
 
 def target_filter(bug,task):

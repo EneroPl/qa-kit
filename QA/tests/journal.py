@@ -1,0 +1,360 @@
+"""Synthetic journal tests. No account, workspace data, production server or tracker."""
+from copy import deepcopy
+from contextlib import redirect_stdout
+import io
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+from threading import Thread
+from unittest.mock import patch
+from urllib.parse import urlsplit,parse_qs
+
+sys.dont_write_bytecode=True
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+import qa
+import hub
+import journal as j
+import journal_io as api
+import mdreport as md
+
+RID='a'*32
+SOURCE=dict(id='S1',label='Календарь, пункт 4',revision='r2')
+UNIT=dict(case='C1',platform='pc')
+PC=dict(platform='pc',deviceType='desktop',browser='Firefox')
+REPORT='/api/reports/'+RID
+BASE=REPORT+'/journals'
+REVIEW=dict(id='b'*16,**UNIT,finding='Не было проверки формы.',cause='Проверили только время.',
+            evidence='Видеозапись E1.',prevention='Проверить оба эффекта.',
+            verification='Проверить дефектную и исправленную версии.')
+
+
+def reject(fn,*args,**kwargs):
+    try:
+        fn(*args,**kwargs)
+    except qa.Problem:
+        return
+    raise AssertionError('Expected journal rejection')
+
+
+def example(mode='full',*,unit=UNIT):
+    log=j.start(mode,task=901,sources=[SOURCE])
+    j.record(log,'scope','Только ПК.',origin='user')
+    j.record(log,'plan','Время сохранено.',source='S1',effect='time',**unit)
+    j.record(log,'plan','Форма закрыта.',source='S1',effect='dialog',phase='transition',**unit)
+    j.record(log,'setup','Редактор. Проверены web-42 и api-12.',system=PC,**unit)
+    j.record(log,'action','Отпустили мышь.',**unit)
+    assert j.measure(log,lambda:True,effect='dialog',phase='transition',**unit)
+    j.record(log,'observe','В карточке 11:00.',effect='time',status='pass',evidence='E1',**unit)
+    j.record(log,'cleanup','Исходное время восстановлено.')
+    c=dict(id='C1',name='Перенос',expected='Время сохранено, форма закрыта.',
+           actions=['Перенесите встречу.'],cells=dict(pc=dict(status='pass',detail='Форма не открывалась.')))
+    facts=dict(mode=mode,task='901',title='Календарь',release='800',frontend='web-42',backend='api-12',
+               branch='develop',checks=[c],handoff=False)
+    if mode in ('full','regression'):
+        facts['plan']=[dict(id='C1',platforms=['pc'],expected=c['expected'])]
+    if 'bug' in unit:
+        facts.update(issues=[dict(id='B1',title='Лишняя форма',criterion='C1',steps=['Перенести'],
+                          expected='Формы нет.',actual='Открылась форма.',systems=[PC])],
+                     selectedBugs=['B1'],retests=[dict(bug='B1',status='Исправлен',platform='pc',
+                        system=PC,build='42',note='Форма не открылась.',conditionMet=True,expectedMet=True)])
+    return dict(facts=facts,journal=log,requestKey=secrets.token_hex(16))
+
+
+def prepare(data):
+    return j.prepare(data,md.publication(data))
+
+
+def control():
+    generated=j.start('full',sources=[SOURCE],plan=[dict(id='C1',source='S1',role='Редактор',
+                platforms=['pc','mobile'],expected='Время сохранено.',
+                effects=[dict(id='form',expected='Форма закрыта.',phase='transition',platforms=['pc'])])])
+    assert [(e['platform'],e['effect']) for e in generated['events'] if e['kind']=='plan']==[
+            ('pc','main'),('pc','form'),('mobile','main')]
+    planned=example()
+    spec=planned['facts']['plan'][0]
+    spec.update(source='S1',effects=[dict(id='dialog',phase='transition',expected='Форма закрыта.')])
+    flow=planned['journal']=j.start('full',sources=[SOURCE],plan=[spec])
+    j.record(flow,'action','Перенос.',**UNIT)
+    j.measure(flow,lambda:True,effect='dialog',phase='transition',**UNIT)
+    j.measure(flow,lambda:True,effect='main',phase='final',**UNIT)
+    assert prepare(planned)['events'][-1]['status']=='pass'
+    flow['events']=[e for e in flow['events'] if e.get('effect')!='dialog']
+    reject(prepare,planned)
+    data=example()
+    trace=prepare(data)
+    assert trace['complete'] and not any(e['kind']=='decision' for e in data['journal']['events'])
+    assert not j.prepare({'facts':data['facts']},md.publication(data))
+    assert not j.prepare(dict(data,journal=False),md.publication(data))
+    doc=j.finish(trace,RID)
+    assert api.analyze(doc)[0]['open']==[]
+    for value in ('pass','fail','missing','snapshot','summary','wrong-attempt','unrelated'):
+        case=deepcopy(data)
+        events=case['journal']['events']
+        observation=events[5]
+        if value=='pass':
+            assert prepare(case)['complete']
+            continue
+        if value=='fail':
+            observation['status']='fail'
+            reject(prepare,case)
+            case['facts']['checks'][0]['cells']['pc']['status']='fail'
+            assert api.analyze(j.finish(prepare(case),RID))[0]['failed']==['dialog']
+            continue
+        if value=='missing':
+            del events[5]
+        if value=='snapshot':
+            observation['phase']='final'
+        if value=='summary':
+            observation['origin']='summary'
+        if value=='wrong-attempt':
+            observation['attempt']=2
+        if value=='unrelated':
+            observation['case']='C2'
+        reject(prepare,case)
+    # No artificial dialog check for unrelated features or approved alternatives.
+    independent=example()
+    for event in independent['journal']['events']:
+        if event.get('effect')=='dialog':
+            event.update(effect='duplicates',phase='final',text='Ровно один заказ.')
+    assert prepare(independent)['complete']
+    independent['journal']['events'].pop(5)
+    reject(prepare,independent)
+    permitted=example()
+    permitted['journal']['events'][2]['text']='Открылась предусмотренная форма.'
+    permitted['facts']['checks'][0]['expected']='Форма открыта по запросу пользователя.'
+    permitted['facts']['plan'][0]['expected']=permitted['facts']['checks'][0]['expected']
+    assert prepare(permitted)['complete']
+    partial=example()
+    partial['journal']['events'].pop(5)
+    partial['facts']['checks'][0]['cells']['pc']['status']='partial'
+    p=prepare(partial)
+    assert not p['complete'] and j.summary(p)['gaps']
+    repeated=example()
+    log=repeated['journal']
+    log['events'][5]['status']='fail'
+    log['events'].pop()
+    j.record(log,'change','Исправление обработчика в новой сборке.',**UNIT)
+    j.record(log,'action','Перенесли ещё раз.',attempt=2,**UNIT)
+    for effect,phase in [('dialog','transition'),('time','final')]:
+        j.measure(log,lambda:True,effect=effect,phase=phase,attempt=2,**UNIT)
+    j.record(log,'cleanup','Восстановлено.')
+    assert api.analyze(j.finish(prepare(repeated),RID))[0]['failed']==['dialog']
+    log['events'].pop(7)
+    reject(prepare,repeated)
+    for mode in ('bug','quick'):
+        focused=example(mode,unit=dict(UNIT,bug='B1',systemIndex=0))
+        decision=prepare(focused)['events'][-1]
+        assert decision['system']==PC and decision['bug']=='B1' and decision['systemIndex']==0
+        focused['journal']['events'][5]['systemIndex']=1
+        reject(prepare,focused)
+    for mode in ('full','quick','regression'):
+        assert prepare(example(mode))['complete']
+    devices=example()
+    log=devices['journal']
+    actions=[e for e in log['events'] if e.get('case')]
+    for event in actions:
+        event['systemIndex']=0
+    log['events'][-1:-1]=[dict(e,systemIndex=1,at=j.now()) for e in actions]
+    for event in log['events']:
+        if 'at' in event:
+            event['at']=log['started']
+        if event['kind']=='setup' and event['systemIndex']==1:
+            event['system']=dict(PC,browser='Chrome')
+    assert len(api.analyze(j.finish(prepare(devices),RID)))==2
+    log['events'].pop(-2)
+    reject(prepare,devices)
+    extra=example('supplement')
+    merged=md.publication(example())
+    merged['checks'].append(dict(merged['checks'][0],id='prior'))
+    source='c'*32
+    log=j.prepare(extra,merged,base=source)
+    assert j.finish(log,RID)['base']==source and 'base' not in j.finish(log,source)
+    assert not any(e.get('case')=='prior' for e in log['events'])
+    reject(j.prepare,dict(extra,journal=dict(extra['journal'],base=RID)),merged,base=source)
+    steps=[]
+    auto=j.start('quick')
+    j.perform(auto,lambda:steps.append(1),'Выбрать время.',**UNIT)
+    assert steps==[1] and auto['events'][0]['origin']=='driver'
+    reject(j.measure,auto,lambda:None,effect='time',phase='final',**UNIT)
+    assert auto['events'][-1]['kind']=='gap'
+    assert not j.measure(auto,lambda:False,effect='time',phase='final',**UNIT)
+    assert not any('journal' in key for key in md.publication(data))
+    for text in ('token=not-a-secret','X qa_'+'z'*32,'test@invalid.example','/Users/demo/file',
+                 'https://example.invalid','<b>raw</b>','Authorization: Bearer fake','GET /api',
+                 'user: prompt','+7 999 333 22 11','data:image/png;base64,xxx'):
+        reject(j.record,log,'scope',text)
+    reject(j.record,log,'action','Действие',**UNIT,serial='private')
+    reject(j.record,log,'action','Действие',**UNIT,origin='guess')
+    reject(j.record,log,'scope','Условие',source='unknown')
+    reject(j.validate,dict(log,events=log['events']+[dict(log['events'][0],at=1)]))
+    reject(j.validate,dict(log,events=[log['events'][0]]*3001))
+    reject(j.validate,dict(log,events=[dict(log['events'][0],text='Я'*990)]*300))
+    reject(j.validate_review,dict(REVIEW,evidence='token=private'))
+    reject(prepare,dict(data,journal=dict(data['journal'],task='902')))
+    reject(prepare,dict(data,journal=dict(data['journal'],mode='bug')))
+    print('OK: original plan, actions, transition, retries, controls, evidence, retest scope and privacy')
+
+
+class Server(BaseHTTPRequestHandler):
+    def log_message(self,*args):
+        pass
+    def answer(self,status,obj):
+        body=hub.packed(obj)
+        self.send_response(status)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def handle_request(self):
+        state=self.server
+        path=urlsplit(self.path).path
+        params=parse_qs(urlsplit(self.path).query)
+        state.calls.append((self.command,self.path))
+        if self.headers.get('Authorization')!='Bearer '+state.token:
+            return self.answer(401,{})
+        if self.command=='POST':
+            value=json.loads(self.rfile.read(int(self.headers['Content-Length'])) or b'{}')
+            if path=='/api/reports':
+                assert 'journal' not in value
+                state.submitted=value
+                return self.answer(201,{'id':RID})
+            if path==REPORT+'/open':
+                return self.answer(200,{'url':state.url+'/open#'+'x'*32})
+            if state.error:
+                return self.answer(state.error,{})
+            key=self.headers.get('Idempotency-Key')
+            assert key==(value['run'] if path==BASE else value['id'])
+            target=state.logs if path==BASE else state.reviews
+            if key in target and target[key]!=value:
+                return self.answer(409,{})
+            status=200 if key in target else 201
+            target[key]=value
+            return self.answer(503 if state.lose else status,dict(report=RID,run=key) if path==BASE else {'id':key})
+        if path==BASE:
+            return self.answer(200,{'runs':[{k:r[k] for k in ('run','started','ended','complete','mode')}
+                                            for r in state.logs.values()]})
+        def matches(r):
+            return all(k not in r or r[k]==v[0] for k,v in params.items())
+        if path.endswith('/reviews'):
+            return self.answer(200,{'reviews':[r for r in state.reviews.values() if matches(r)]})
+        run=path.rsplit('/',1)[-1]
+        if run not in state.logs or state.hide:
+            return self.answer(404,{})
+        doc=state.logs[run]
+        return self.answer(200,dict(doc,events=[e for e in doc['events'] if matches(e)],**state.override))
+    do_GET=do_POST=handle_request
+
+
+def cli(*args,data=None):
+    output=io.StringIO()
+    with patch.object(sys,'stdin',io.TextIOWrapper(io.BytesIO(hub.packed(data or {})))),redirect_stdout(output):
+        qa.main(['journal',*args])
+    return json.loads(output.getvalue())
+
+
+def integration(server,folder):
+    root=Path(folder)
+    client=hub.Client(server.url)
+    data=example()
+    current=data['journal']['run']
+    command=[sys.executable,'-B',str(ROOT/'qa.py'),'preflight']
+    result=subprocess.run(command,input=hub.packed(data),capture_output=True,check=True,cwd=root)
+    assert json.loads(result.stdout)['journalPreview']['complete']
+    assert not list(root.iterdir())
+    bad=deepcopy(data)
+    bad['journal']['events'].pop(5)
+    reject(hub.send,client,bad,{},None)
+    reject(hub.send,client,data,{},None,approved=False)
+    assert not server.calls
+    assert cli('start','bug')['mode']=='bug'
+    assert cli('append',data={'journal':data['journal'],'events':[dict(kind='scope',text='Только ПК.')]})['events']
+    server.lose=True
+    out=hub.send(client,data,{},None)
+    assert out['saved'] and out['opened'] and out['journal']['saved'] and server.calls.count(('POST',BASE))==1
+    assert server.calls[-1]==('GET',BASE+'/'+current)
+    assert server.submitted==md.publication(data) and 'journal' not in server.submitted
+    assert cli('list',RID)['runs'][0]['run']==current
+    assert not list(root.iterdir())
+    assert cli('investigate',RID,current,'--case','C1','--platform','pc')['checks'][0]['decision']=='pass'
+    assert server.calls[-2][1].endswith('?case=C1&platform=pc')
+    assert not cli('investigate',RID,current,'--case','not-in-plan')['checks']
+    old=deepcopy(server.logs[current])
+    reviewArgs=['review',RID,current]
+    reject(cli,*reviewArgs,data=REVIEW)
+    assert cli(*reviewArgs,'--approve',data=REVIEW)['id']==REVIEW['id']
+    assert server.logs[current]==old
+    server.lose=False
+    assert api.store(client,RID,current,old)['run']==current
+    assert api.store(client,RID,current,dict(old,ended=old['ended']+1))['run']==current
+    other=deepcopy(old)
+    other['events'][0]['text']='Другие границы.'
+    reject(api.store,client,RID,current,other)
+    reject(api.store,client,RID,current,dict(old,complete=False))
+    assert not list(root.iterdir())
+    for override in ({'report':'c'*32},{'run':'a'*16}):
+        server.override=override
+        reject(api.read,client,RID,current)
+    server.override={}
+    for status in (401,403,404,409,413,415,422):
+        server.error=status
+        result=hub.send(client,example(),{},None)
+        assert result['saved'] and result['journal']['saved'] is False and result['journal']['status']==status
+    server.error=None
+    server.lose=server.hide=True
+    uncertain=hub.send(client,example(),{},None)
+    assert uncertain['saved'] and uncertain['journal']['saved'] is None
+    server.hide=server.lose=False
+    count=len(server.calls)
+    assert 'journal' not in hub.send(client,dict(data,journal=False),{},None)
+    assert len(server.calls)==count+2
+    trace=prepare(data)
+    for saved in (False,None):
+        assert not api.deliver(client,trace,dict(saved=saved))['saved']
+    assert len(server.calls)==count+2
+    assert not list(root.iterdir())
+    reject(client.request,'GET',BASE+'/../secret')
+    reject(client.request,'POST',BASE+'/'+current)
+    reject(client.request,'GET',BASE+'/'+current+'?other=secret')
+    reject(client.request,'POST',BASE,b'{}',key='bad')
+    reject(api.address,RID,current,case='C1&private=1')
+    # Only this explicit command may render. Keep the export in a disposable workspace.
+    with patch.object(qa,'ROOT',root):
+        (root/'templates').mkdir()
+        (root/'templates/journal.html').write_bytes((ROOT/'templates/journal.html').read_bytes())
+        value=cli('html',RID,current,'--case','C1')
+        file=Path(value['path'])
+        text=file.read_text('utf8')
+        assert file.parent==root and file.suffix=='.html'
+        assert 'В карточке 11:00.' in text and REVIEW['finding'] in text and '{{' not in text
+        assert 'Content-Security-Policy' in text and '<script' not in text and server.token not in text
+        assert cli('html',RID,current,'--case','C1')==value
+        assert len(list(root.glob('*.html')))==1
+    print('OK: preflight, loopback QA Bot, separate receipt, loss, review, scoped investigation, export only on request')
+
+
+if __name__=='__main__':
+    control()
+    with ThreadingHTTPServer(('127.0.0.1',0),Server) as s,tempfile.TemporaryDirectory() as temp:
+        s.url='http://127.0.0.1:'+str(s.server_port)
+        s.token='qa_'+secrets.token_urlsafe(24)
+        s.logs,s.reviews,s.override,s.calls={},{},{},[]
+        s.lose=s.hide=False
+        s.error=None
+        worker=Thread(target=s.serve_forever,daemon=True)
+        worker.start()
+        before=Path.cwd()
+        try:
+            os.chdir(temp)
+            with patch.dict(os.environ,QA_KIT_ORIGIN=s.url),patch.object(hub,'credential',return_value=s.token), \
+                 patch.object(hub,'open_browser'):
+                integration(s,Path(temp).resolve())
+        finally:
+            os.chdir(before)
+            s.shutdown()
+            worker.join()

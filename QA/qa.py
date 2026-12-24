@@ -40,13 +40,13 @@ def platform_scope(value):
     return keys
 
 
-def handoff_file(text,task,*,prefix='iOS-Check'):
+def handoff_file(text,task,*,prefix='iOS-Check',extension='.md'):
     """Deliver one standalone task. Never overwrite a prior file or write a draft."""
     raw=text.encode('utf8')
     need(task is None or re.fullmatch('[1-9][0-9]{0,9}',str(task)),'Проверьте номер задачи.')
     label=prefix+('-'+str(task) if task is not None else '')
     for name in (label,label+'-'+hashlib.sha256(raw).hexdigest()[:12]):
-        path=ROOT/(name+'.md')
+        path=ROOT/(name+extension)
         if path.is_symlink():
             continue
         try:
@@ -62,7 +62,7 @@ def handoff_file(text,task,*,prefix='iOS-Check'):
                 path.unlink(missing_ok=True)
                 raise
         return str(path)
-    raise Problem('Не удалось выдать памятку без перезаписи чужого файла.')
+    raise Problem('Не удалось выдать документ без перезаписи чужого файла.')
 
 
 def task_handoff(facts,report,*,title=None):
@@ -105,10 +105,14 @@ def main(args=None):
     if args[:1]==['time']:
         import diagnostics
         return diagnostics.timing_cli(args[1:])
+    if args[:1]==['journal']:
+        import journal_io
+        return journal_io.main(args[1:])
     parser = argparse.ArgumentParser(description='QA Kit. Команды документов — qa.py bot --help')
     parser.add_argument('--kit-version',action='version',version=(ROOT/'qa-acceptance'/'VERSION').read_text('utf8').strip())
     commands = parser.add_subparsers(dest='command',required=True)
     commands.add_parser('time',help='Хронометраж прогона и параллельных этапов')
+    commands.add_parser('journal',help='Журнал прогона и разбор пропусков')
     ready=commands.add_parser('android-ready',help='Дождаться загрузки выбранного эмулятора и сверить ОС и API')
     ready.add_argument('--emulator',required=True)
     ready.add_argument('--platform',choices=ANDROID_VERSIONS,default='a17')
@@ -167,11 +171,15 @@ def main(args=None):
             if result['needed']:
                 result.update(task_handoff(facts,mdreport.publication(data,scope)))
         elif a.command=='preflight':
+            import journal
             need('continuation' not in data and facts.get('mode')!='supplement',
                  'Для допроверки используйте bot preview.')
             report=mdreport.publication(data,scope)
             result=dict(decision=report['recap']['decision'],checks=len(report['checks']),
                         issues=len(report['issues']),observations=len(report['retests']))
+            trace=journal.prepare(data,report)
+            if trace:
+                result['journalPreview']=journal.summary(trace)
             if mdreport.needs_handoff(facts):
                 result['handoffPreview']=mdreport.task_assignment(facts,report)[1]
             if facts.get('plan'):

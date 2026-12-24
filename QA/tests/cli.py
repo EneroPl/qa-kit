@@ -35,7 +35,8 @@ def state(folder):
 
 with tempfile.TemporaryDirectory() as tmp:
     home=Path(tmp)
-    for name in ('qa.py','hub.py','mdreport.py','diagnostics.py','history.py','qa-acceptance/VERSION'):
+    for name in ('qa.py','hub.py','mdreport.py','journal.py','journal_io.py',
+                 'diagnostics.py','history.py','qa-acceptance/VERSION'):
         (home/name).parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/name,home/name)
     for path in ['tasks/901/results.json','Отчёты/901/901-Report.md','regression/index.html']:

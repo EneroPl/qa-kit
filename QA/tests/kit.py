@@ -47,12 +47,24 @@ def main(folder):
     assert binary == package_kit.pack(dict(reversed(list(files.items()))))
     assert kit.unpack(binary) == files
     assert not any('LOCAL.md' in p or '/tasks/' in p or '/regression/' in p for p in files)
-    for name in ('../escape', 'QA/tasks/private.json', 'QA/LOCAL.md', 'QA/Task-Cases-901.md',
+    for name in ('../escape', 'QA/tasks/private.json', 'QA/LOCAL.md', 'QA/Task-Cases-901.md','QA/QA-Journal-901.html',
                  'QA/qa-acceptance/references/../bad.md'):
         fails(kit.unpack, package_kit.pack({**files, name: b'unexpected'}))
     fails(kit.version, '01.2.0')
     cli('--tag', 'v0.0.0-invalid', script=QA/'scripts/package_kit.py', bad=True)
     first = release(folder/'first', binary)
+    # An upgrade from the actual 2.x file layout must survive rollback.
+    previous_files = {n:v for n,v in files.items() if n not in
+                      {'QA/'+name for name in set(kit.FILES)-set(kit.FILES_2)}}
+    previous_files[kit.VERSION] = b'2.9.0\n'
+    old_archive = release(folder/'legacy',package_kit.pack(previous_files))
+    prior_root = folder/'Upgrade'
+    with patch.dict(os.environ,CODEX_HOME=str(folder/'upgrade-home')):
+        cli('install','--workspace',prior_root,'--archive',old_archive)
+        cli('install','--workspace',prior_root,'--archive',first)
+        assert (prior_root/'QA/journal.py').is_file()
+        cli('rollback','--workspace',prior_root)
+        assert not (prior_root/'QA/journal.py').exists() and (prior_root/kit.VERSION).read_bytes()==b'2.9.0\n'
     future = '.'.join(map(str, (kit.version(number)[0] + 1, 0, 0)))
     updated = dict(files)
     updated[kit.VERSION] = (future + '\n').encode()
@@ -66,7 +78,7 @@ def main(folder):
     paths = ('QA/LOCAL.md', 'QA/.python-path', 'QA/.skill-version', 'QA/tasks/T/history.json',
              'QA/.qa-kit/hub-url', 'QA/.qa-kit/timing.sqlite3', 'QA/Отчёты/T/T-Report.md', 'QA/regression/hub/T/results.md',
              'QA/Отчёты/T/Report-v1.html', 'QA/regression/index.json', 'QA/archive/a', 'QA/tasks/T/evidence/a',
-             'QA/Task-Cases-901.md')
+             'QA/Task-Cases-901.md','QA/QA-Journal-901.html')
     for name in paths:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)

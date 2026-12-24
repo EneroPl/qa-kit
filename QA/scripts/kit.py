@@ -26,8 +26,9 @@ FILES_1_0 = (
     'scripts/sync_skill.py', 'scripts/package_kit.py', 'scripts/kit.py',
 )
 # Keep previous layouts readable when the release allowlist changes.
-FILES = (*FILES_1_0, 'mdreport.py', 'hub.py', 'tests/hub.py')
-LAYOUTS = (FILES_1_0, FILES)
+FILES_2 = (*FILES_1_0, 'mdreport.py', 'hub.py', 'tests/hub.py')
+FILES = (*FILES_2, 'journal.py', 'journal_io.py', 'templates/journal.html', 'tests/journal.py')
+LAYOUTS = (FILES_1_0, FILES_2, FILES)
 # Original distribution (66dc92f). Only these files changed during the migration.
 LEGACY = {
     'QA/scripts/package_kit.py': 'd43e38c04a95c65d0494d1c033f6d8c6f2e6568bdaace2fb14999f42199675e3',

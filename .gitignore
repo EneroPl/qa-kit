@@ -17,6 +17,7 @@ evidence/
 /QA/release-notes.md
 /QA/iOS-Check*.md
 /QA/Task-Cases*.md
+/QA/QA-Journal-*.html
 /QA/QA-recovery-*.md
 .env
 .env.*

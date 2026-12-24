@@ -196,13 +196,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not json.loads(invoke(*cmd,'a17',raw=json.dumps(complete).encode()).stdout)['needed']
     assert state(home)==before_cases
     ios=json.loads(invoke(*cmd,'a17',raw=json.dumps(dict(facts=example)).encode()).stdout)
-    portable=Path(ios['path']).read_text('utf8')
+    ios_path=Path(ios['path'])
+    # Windows TEMP may use an 8.3 alias while the CLI returns the resolved directory.
+    assert ios_path.parent.samefile(home)
+    portable=ios_path.read_text('utf8')
     assert ios['count']==1 and 'жестом назад' in portable and 'Цвет стал серым' in portable
     result=task_file(example)['handoff']
     path=Path(result['path'])
     assert path.parent.samefile(home) and path.name=='Task-Cases-901.md'
     assert task_file(example)['handoff']==result and 'missing' not in result
-    assert set(state(home))-set(before_cases)=={Path(path.name),Path(ios['path']).relative_to(home)}
+    assert set(state(home))-set(before_cases)=={Path(path.name),Path(ios_path.name)}
     text=path.read_text('utf8')
     assert 'Вариант для клиента · Android' in text and 'Коснуться названия' in text
     assert 'Создайте отдельный' in text and 'Удалите только' in text and 'повторите' in text.lower()

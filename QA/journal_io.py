@@ -9,6 +9,7 @@ import sys
 
 import hub
 import journal as j
+import mdreport as md
 import qa
 from qa import need
 
@@ -28,15 +29,181 @@ def address(report,run=None,*,reviews=False,case=None,platform=None):
     return path+('?'+'&'.join(query) if query else '')
 
 
+SUMMARY={'run','mode','started','ended','complete'}
+TASK_SUMMARY=SUMMARY|{'report','rid','tag','cases'}
+
+
+def check_summary(row):
+    need(isinstance(row,dict) and SUMMARY<=row.keys() and j.matches(j.RUN,row['run'])
+         and row['mode'] in j.MODES and type(row['complete']) is bool
+         and j.timestamp(row['ended'])>=j.timestamp(row['started']),'Проверьте сводку прогонов.')
+
+
 def list_runs(client,report):
     response=client.request('GET',address(report))
     runs=response.get('runs')
     need(isinstance(runs,list),'Нет списка прогонов.')
     for row in runs:
-        need(isinstance(row,dict) and row.keys()=={'run','mode','started','ended','complete'} and
-             j.matches(j.RUN,row['run']) and row['mode'] in j.MODES and type(row['complete']) is bool
-             and j.timestamp(row['ended'])>=j.timestamp(row['started']),'Проверьте сводку прогонов.')
+        check_summary(row)
+        need(row.keys()==SUMMARY,'Неожиданные поля списка прогонов.')
     return runs
+
+
+def task_runs(client,task):
+    """Read every author-scoped page before selecting a run. Never use the global feed."""
+    need(j.matches(hub.NUMBER,task),'Укажите номер основной задачи.')
+    path='/api/tasks/'+task+'/journals'
+    cursor=None
+    seen=set()
+    runs={}
+    reports={}
+    error='Не удалось проверить полный список журналов задачи. Повторите поиск.'
+    while True:
+        try:
+            page=client.request('GET',path+('?cursor='+cursor if cursor else ''))
+        except hub.HTTPError as exc:
+            if exc.status==404 and not cursor:
+                raise qa.Problem('Поиск журналов по задаче недоступен в QA Bot. Если известен отчёт, используйте journal list.') from None
+            if cursor and exc.status in (400,404,409,422):
+                raise qa.Problem(error) from None
+            raise
+        need(isinstance(page,dict) and page.keys()=={'task','runs','next'} and
+             page['task']==task and isinstance(page['runs'],list),error)
+        for row in page['runs']:
+            check_summary(row)
+            need(TASK_SUMMARY<=row.keys()<=TASK_SUMMARY|{'base'} and j.matches(j.REPORT,row['report'])
+                 and j.matches(hub.NUMBER,row['rid']) and j.safe(row['tag'])
+                 and ('base' not in row or j.matches(j.REPORT,row['base']) and row['base']!=row['report'])
+                 and isinstance(row['cases'],list) and len(row['cases'])<=3000,error)
+            key=(row['report'],row['run'])
+            release=(row['rid'],row['tag'])
+            need(key not in runs and reports.setdefault(row['report'],release)==release,error)
+            ids=set()
+            for case in row['cases']:
+                need(isinstance(case,dict) and case.keys()=={'id','platforms'} and
+                     j.identifier(case['id']) not in ids,error)
+                ids.add(case['id'])
+                platforms=case['platforms']
+                need(isinstance(platforms,list) and all(isinstance(p,str) and p in qa.PLATFORMS for p in platforms)
+                     and len(platforms)==len(set(platforms)),error)
+            runs[key]=row
+        cursor=page['next']
+        if cursor is None:
+            return list(runs.values())
+        need(page['runs'] and j.matches(hub.CURSOR,cursor) and cursor not in seen,error)
+        seen.add(cursor)
+
+
+def verify_report(doc,task,row):
+    need(isinstance(doc,dict) and doc.get('id')==row['report'] and str(doc.get('task'))==task and
+         str(doc.get('rid'))==row['rid'] and doc.get('tag')==row['tag'] and
+         not doc.get('sample') and doc.get('source')!='planfix','Отчёт не совпадает с задачей или релизом.')
+
+
+def describe(client,task,runs):
+    """Expose only labels from this run's scope. A merged report may include older checks."""
+    wanted={}
+    for row in runs:
+        wanted.setdefault(row['report'],set()).update(c['id'] for c in row['cases'])
+    result={}
+    for row in runs:
+        report=row['report']
+        if report in result or not wanted[report]:
+            continue
+        doc=hub.document(client,report,'report.json')
+        verify_report(doc,task,row)
+        names={}
+        for check in md.rows(doc,'checks'):
+            key=check.get('id')
+            if key in wanted[report]:
+                need(key not in names,'Повторяется ID сценария в отчёте.')
+                try:
+                    names[key]=j.safe(check.get('name'))
+                except qa.Problem:
+                    names[key]=None
+        result[report]=names
+    return result
+
+
+def find(client,task,*,release=None,mode=None,case=None,platform=None,report=None,run=None,names=False):
+    """Select on exact constraints only. Free-form symptoms stay in the conversation."""
+    if case is not None:
+        j.identifier(case)
+    if release is not None:
+        j.safe(release)
+    need((report is None or j.matches(j.REPORT,report)) and (run is None or report and j.matches(j.RUN,run))
+         and (mode is None or mode in j.MODES) and (platform is None or platform in qa.PLATFORMS),
+         'Проверьте параметры поиска журнала.')
+    rows=task_runs(client,task)
+    matches=[]
+    for row in rows:
+        if (release and release not in (row['rid'],row['tag']) or mode and mode!=row['mode'] or
+                report and report!=row['report'] or run and run!=row['run']):
+            continue
+        cases=[c for c in row['cases'] if (not case or c['id']==case)
+               and (not platform or platform in c['platforms'])]
+        if cases or not (case or platform):
+            matches.append(dict(row,cases=cases))
+    result=dict(task=task,total=len(rows),runs=matches,selected=None)
+    if names and matches:
+        result['names']=describe(client,task,matches)
+    if len(matches)==1:
+        row=matches[0]
+        result['selected']=dict(report=row['report'],run=row['run'])
+    elif matches:
+        result['notice']='Несколько прогонов. Сверьте условия, этап и релиз. Не выбирайте автоматически самый новый.'
+    elif rows:
+        result['notice']='Нет точного совпадения. Сверьте охват без фильтров. Сценарий мог отсутствовать в плане.'
+    else:
+        result['notice']='Для этой задачи нет доступных журналов. По этому ответу нельзя установить причину.'
+    return result
+
+
+def verify_selection(doc,task,row,platform):
+    need(doc.get('task',task)==task and all(doc[k]==row[k] for k in SUMMARY|{'report'})
+         and doc.get('base')==row.get('base'),'Журнал не совпадает с выбранным прогоном задачи.')
+    cases={}
+    for e in doc['events']:
+        if 'case' in e:
+            clients=cases.setdefault(e['case'],set())
+            if 'platform' in e:
+                clients.add(e['platform'])
+    # Common events can survive a platform filter. Compare only platform-specific pairs then.
+    expected={c['id']:set(c['platforms']) for c in row['cases']}
+    if platform:
+        cases={k:v for k,v in cases.items() if v}
+        expected={k:{platform} for k in expected}
+    need(cases==expected,'Сценарии журнала не совпадают с выбранной частью прогона.')
+
+
+def investigate(client,a):
+    row=None
+    need((a.report is None)==(a.run is None),'Для известного прогона нужны оба ID отчёта и прогона.')
+    if a.task is not None:
+        result=find(client,a.task,release=a.release,mode=a.mode,report=a.report,run=a.run,
+                    case=a.case,platform=a.platform)
+        if not result['selected']:
+            return result
+        row=result['runs'][0]
+        report,run=row['report'],row['run']
+        verify_report(client.request('GET',hub.report_path(report)),a.task,row)
+    else:
+        need(a.report and a.run and a.release is None and a.mode is None,
+             'Укажите --task с номером основной задачи или пару ID отчёта и прогона.')
+        report,run=a.report,a.run
+    filt=dict(case=a.case,platform=a.platform)
+    doc=read(client,report,run,**filt)
+    if row is not None:
+        verify_selection(doc,a.task,row,a.platform)
+    if a.scope:
+        return dict(report=report,run=run,mode=doc['mode'],complete=doc['complete'],sources=doc['sources'],
+                    scope=[e for e in doc['events'] if e['kind'] in ('scope','plan','setup','change','gap')])
+    checks=analyze(doc)
+    reviews=read(client,report,run,reviews=True,**filt)
+    result=dict(journal=doc,checks=checks,reviews=reviews)
+    if not checks:
+        result['notice']='Для выбранного сценария нет записей. Причина пока неизвестна.'
+    return result
 
 
 def read(client,report,run,*,case=None,platform=None,reviews=False):
@@ -196,14 +363,30 @@ def main(args):
     begin=actions.add_parser('start',help='Начать журнал в памяти с планом из stdin')
     begin.add_argument('mode',choices=j.MODES)
     actions.add_parser('append',help='Добавить текущие события в объект из stdin')
-    for name,label in [('list','Список прогонов'),('investigate','Сверить события выбранного сценария'),
+    search=actions.add_parser('find',help='Найти свои прогоны по номеру основной задачи')
+    search.add_argument('task')
+    search.add_argument('--report',help='Ограничить поиск одним отчётом этой задачи')
+    search.add_argument('--names',action='store_true',help='Добавить названия только найденных сценариев')
+    search.add_argument('--case')
+    investigation=actions.add_parser('investigate',help='Сверить события выбранного сценария или охват')
+    investigation.add_argument('report',nargs='?')
+    investigation.add_argument('run',nargs='?')
+    investigation.add_argument('--task',help='Номер основной задачи для поиска и сверки прогона')
+    target=investigation.add_mutually_exclusive_group(required=True)
+    target.add_argument('--case')
+    target.add_argument('--scope',action='store_true',help='Сверить план и пробелы без подробностей других проверок')
+    for command in (search,investigation):
+        command.add_argument('--platform',choices=qa.PLATFORMS)
+        command.add_argument('--release',help='Точный тег или номер релиза')
+        command.add_argument('--mode',choices=j.MODES)
+    for name,label in [('list','Список прогонов'),
                        ('review','Сохранить отдельный разбор из stdin'),('html','Выдать автономный HTML по запросу')]:
         command=actions.add_parser(name,help=label)
         command.add_argument('report')
         if name!='list':
             command.add_argument('run')
-        if name in ('investigate','html'):
-            command.add_argument('--case',required=name=='investigate')
+        if name=='html':
+            command.add_argument('--case')
             command.add_argument('--platform',choices=qa.PLATFORMS)
         if name=='review':
             command.add_argument('--approve',action='store_true')
@@ -225,7 +408,12 @@ def main(args):
     if a.action=='list':
         print(qa.inline({'runs':list_runs(client,a.report)}))
         return
-    if a.action=='review':
+    if a.action=='find':
+        result=find(client,a.task,case=a.case,platform=a.platform,release=a.release,mode=a.mode,
+                    report=a.report,names=a.names)
+    elif a.action=='investigate':
+        result=investigate(client,a)
+    elif a.action=='review':
         need(a.approve,'Сохранение разбора требует отдельного поручения.')
         review=hub.read_input(sys.stdin.buffer,False)[0]
         review.setdefault('id',secrets.token_hex(8))
@@ -236,12 +424,6 @@ def main(args):
         filt=dict(case=a.case,platform=a.platform)
         doc=read(client,a.report,a.run,**filt)
         reviews=read(client,a.report,a.run,reviews=True,**filt)
-        if a.action=='html':
-            text=render(doc,reviews,filtered=bool(a.case or a.platform))
-            result=dict(path=qa.handoff_file(text,None,prefix='QA-Journal-'+a.run,extension='.html'))
-        else:
-            checks=analyze(doc)
-            result=dict(journal=doc,checks=checks,reviews=reviews)
-            if not checks:
-                result['notice']='Для выбранного сценария нет записей. Причина пока неизвестна.'
+        text=render(doc,reviews,filtered=bool(a.case or a.platform))
+        result=dict(path=qa.handoff_file(text,None,prefix='QA-Journal-'+a.run,extension='.html'))
     print(qa.inline(result))

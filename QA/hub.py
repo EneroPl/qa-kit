@@ -37,6 +37,8 @@ QUEUE=re.compile(re.escape(MISSING)+r'\?limit=(?:[1-9]|10)(?:&after='+NUMBER+r')
 SUBMIT=re.compile(re.escape(MISSING)+r'(?:\?'+TARGET+r')?')
 MEDIA=r'[a-f0-9]{64}\.(?:png|jpg|gif|webp|mp4|webm)'
 JOURNALS='/api/reports/'+ID+'/journals'
+CURSOR=r'[A-Za-z0-9_-]{1,256}'
+TASK_JOURNALS=re.compile('/api/tasks/'+NUMBER+r'/journals(?:\?cursor='+CURSOR+r')?')
 JOURNAL_QUERY=r'(?:\?case='+md.KEY+r'(?:&platform=[a-z0-9]+)?|\?platform=[a-z0-9]+)?'
 JOURNAL_GET=re.compile(JOURNALS+'(?:/'+journal.RUN+'(?:/reviews)?'+JOURNAL_QUERY+')?')
 JOURNAL_POST=re.compile(JOURNALS+'(?:/'+journal.RUN+'/reviews)?')
@@ -165,7 +167,8 @@ class Client:
         pairing=path=='/api/pair'
         publishing=method=='POST' and path=='/api/reports'
         recording=method=='POST' and JOURNAL_POST.fullmatch(path)
-        need((method=='GET' and (JOURNAL_GET.fullmatch(path) or ROUTES.fullmatch(path) or QUEUE.fullmatch(path) or
+        need((method=='GET' and (JOURNAL_GET.fullmatch(path) or TASK_JOURNALS.fullmatch(path) or
+                                 ROUTES.fullmatch(path) or QUEUE.fullmatch(path) or
                                  re.fullmatch('/api/reports(?:/'+ID+')?',path))) or
              (method=='POST' and (pairing or publishing or recording or SUBMIT.fullmatch(path) or re.fullmatch('/api/reports/'+ID+'/open',path))),
              'Недопустимая команда QA Bot.')

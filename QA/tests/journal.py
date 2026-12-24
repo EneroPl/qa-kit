@@ -29,6 +29,7 @@ UNIT=dict(case='C1',platform='pc')
 PC=dict(platform='pc',deviceType='desktop',browser='Firefox')
 REPORT='/api/reports/'+RID
 BASE=REPORT+'/journals'
+SEARCH='/api/tasks/901/journals'
 REVIEW=dict(id='b'*16,**UNIT,finding='Не было проверки формы.',cause='Проверили только время.',
             evidence='Видеозапись E1.',prevention='Проверить оба эффекта.',
             verification='Проверить дефектную и исправленную версии.')
@@ -236,6 +237,12 @@ class Server(BaseHTTPRequestHandler):
             status=200 if key in target else 201
             target[key]=value
             return self.answer(503 if state.lose else status,dict(report=RID,run=key) if path==BASE else {'id':key})
+        if path==SEARCH:
+            return self.answer(*state.pages[self.path])
+        if path==REPORT:
+            return self.answer(200,state.meta)
+        if path==REPORT+'/report.json':
+            return self.answer(200,dict(state.meta,checks=state.checks))
         if path==BASE:
             return self.answer(200,{'runs':[{k:r[k] for k in ('run','started','ended','complete','mode')}
                                             for r in state.logs.values()]})
@@ -247,7 +254,7 @@ class Server(BaseHTTPRequestHandler):
         if run not in state.logs or state.hide:
             return self.answer(404,{})
         doc=state.logs[run]
-        return self.answer(200,dict(doc,events=[e for e in doc['events'] if matches(e)],**state.override))
+        return self.answer(200,{**doc,'events':[e for e in doc['events'] if matches(e)],**state.override})
     do_GET=do_POST=handle_request
 
 
@@ -256,6 +263,78 @@ def cli(*args,data=None):
     with patch.object(sys,'stdin',io.TextIOWrapper(io.BytesIO(hub.packed(data or {})))),redirect_stdout(output):
         qa.main(['journal',*args])
     return json.loads(output.getvalue())
+
+
+def task_search(s,client,current):
+    doc=s.logs[current]
+    s.meta=dict(id=RID,task='901',rid='800',tag='v3.34.0')
+    s.checks=[dict(id='C1',name='Перенос встречи',detail='Скрытая подробность'),
+              dict(id='PREV',name='Старая проверка')]
+    original=dict(report=RID,rid='800',tag='v3.34.0',cases=[dict(id='C1',platforms=['pc'])],
+                  **{k:doc[k] for k in api.SUMMARY})
+    later=dict(original,run='8'*16,mode='supplement',complete=False,
+               cases=[dict(id='C2',platforms=['pc']),dict(id='C1',platforms=['mobile'])])
+    # Identical run IDs in two releases are distinct. Never prefer the newer bug retest.
+    other=dict(original,report='e'*32,rid='801',tag='v3.35.0',mode='bug',base=RID)
+    page2=SEARCH+'?cursor=next_2'
+    first=dict(task='901',runs=[other,later],next='next_2')
+    last=dict(task='901',runs=[original],next=None)
+    s.pages={SEARCH:(200,first),page2:(200,last)}
+    mark=len(s.calls)
+    ambiguous=cli('investigate','--task','901','--case','C1','--platform','pc')
+    assert ambiguous['total']==3 and ambiguous['selected'] is None and len(ambiguous['runs'])==2
+    assert s.calls[mark:]==[('GET',SEARCH),('GET',page2)]
+    result=cli('find','901','--case','C1','--platform','pc','--release','v3.34.0','--names')
+    assert result['selected']==dict(report=RID,run=current)
+    assert result['names']=={RID:{'C1':'Перенос встречи'}} and 'подробность' not in qa.inline(result)
+    assert cli('find','901','--mode','supplement','--platform','mobile')['selected']['run']==later['run']
+    assert not cli('find','901','--case','C2','--platform','mobile')['runs']
+    assert not cli('find','901','--mode','full','--release','801')['runs']
+    assert not cli('find','901','--case','C99')['runs']
+    assert cli('investigate','--task','901','--case','C1','--mode','full')['journal']==doc
+    scoped=cli('investigate',RID,current,'--task','901','--scope')
+    assert scoped['scope'] and all(e['kind'] not in ('action','observe') for e in scoped['scope'])
+    assert not cli('investigate',RID,current,'--task','901','--case','C1','--release','801')['selected']
+    assert cli('investigate','--task','901','--release','800','--case','C1','--platform','pc')['reviews']==[REVIEW]
+    s.checks.append(dict(id='C2',name='token=private'))
+    result=cli('find','901','--names','--report',RID)
+    assert result['names'][RID]['C2'] is None and 'private' not in qa.inline(result)
+    assert s.calls[-3:]==[('GET',SEARCH),('GET',page2),('GET',REPORT+'/report.json')]
+    assert all(method=='GET' and path!='/api/reports' for method,path in s.calls[mark:])
+    for override in (dict(task='902'),dict(tag='v3.35.0'),dict(id='c'*32),dict(rid='803')):
+        with patch.dict(s.meta,override):
+            reject(cli,'find','901','--mode','full','--names')
+            reject(cli,'investigate','--task','901','--mode','full','--case','C1')
+    for override in (dict(task='902'),dict(mode='bug'),dict(events=[]),dict(base=RID)):
+        s.override=override
+        reject(cli,'investigate','--task','901','--mode','full','--case','C1')
+    s.override={}
+    s.pages[SEARCH]=(200,dict(last,runs=[]))
+    empty=cli('find','901','--names')
+    assert empty['total']==0 and not empty['selected'] and 'notice' in empty
+    for status in (401,403,404,500):
+        s.pages[SEARCH]=(status,{})
+        reject(cli,'find','901')
+    s.pages[SEARCH]=(200,first)
+    for page in (dict(last,task='902'),dict(last,next='next_2'),dict(last,next='../other'),
+                 dict(last,runs=[other]),dict(last,runs=[dict(original,rid='805')]),
+                 dict(last,runs=[dict(original,cases=[dict(id='C1',platforms=['watch'])])]),
+                 dict(last,runs=[dict(original,cases=original['cases']*2)]),
+                 dict(last,runs=[dict(original,report='bad')]),dict(last,runs=[dict(original,complete=1)])):
+        s.pages[page2]=(200,page)
+        reject(cli,'find','901','--mode','bug')
+    for status in (403,404,409,422,503):
+        s.pages[page2]=(status,{})
+        reject(cli,'investigate','--task','901','--mode','bug','--case','C1')
+    n=len(s.calls)
+    for task in ('0','901/../902','901?cursor=next','901&x=2'):
+        reject(cli,'find',task)
+    reject(client.request,'POST',SEARCH)
+    reject(client.request,'GET',SEARCH+'?cursor=next&task=902')
+    reject(client.request,'GET',SEARCH+'?search=test')
+    reject(cli,'investigate',RID,'--task','901','--scope')
+    assert len(s.calls)==n
+    print('OK: task pagination, exact run and scope, ambiguity, release and task checks, read-only lookup')
 
 
 def integration(server,folder):
@@ -289,6 +368,8 @@ def integration(server,folder):
     reject(cli,*reviewArgs,data=REVIEW)
     assert cli(*reviewArgs,'--approve',data=REVIEW)['id']==REVIEW['id']
     assert server.logs[current]==old
+    task_search(server,client,current)
+    assert not list(root.iterdir())
     server.lose=False
     assert api.store(client,RID,current,old)['run']==current
     assert api.store(client,RID,current,dict(old,ended=old['ended']+1))['run']==current

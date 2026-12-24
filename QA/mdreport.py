@@ -1,4 +1,4 @@
-"""Local coverage, iOS assignment and emergency Markdown. Reports travel as JSON."""
+"""Coverage, task and iOS handoffs, emergency Markdown. Reports travel as JSON."""
 import re
 import qa
 import history
@@ -142,6 +142,13 @@ def has_text(value):
 
 
 SERVER_METHODS={'api':'API','integration':'Интеграционный тест','service':'Сервис','job':'Фоновая задача'}
+CLIENT_METHODS={'ui','e2e','manual'}
+REOPEN={'Повторяется','Частично исправлен','Повторно открыт'}
+
+
+def direct(p,cell):
+    method=cell.get('method')
+    return method in SERVER_METHODS if p=='backend' else not method or method in CLIENT_METHODS
 
 
 def matrix(checks):
@@ -179,7 +186,7 @@ def evaluate(facts,platforms,checks,*,retained=()):
     explicit=facts.get('platforms',[])
     need(isinstance(explicit,(list,dict)) and len(set(explicit))==len(explicit)
          and set(explicit)<=set(platforms or qa.PLATFORMS),'Проверьте охват платформ')
-    selected=list(platforms or (sorted(explicit) if isinstance(explicit,dict) else explicit))
+    selected=list((sorted(explicit) if isinstance(explicit,dict) else explicit) or platforms or [])
     gaps=[]
     if facts.get('mode','full')!='full':
         gaps.append('проверка ограничена заданными сценариями')
@@ -206,6 +213,7 @@ def evaluate(facts,platforms,checks,*,retained=()):
                 mismatch=True
         if not has_text(item.get('expected')):
             gaps.append(key+' ожидание')
+            mismatch=True
         for p in clients:
             cell=check.get('cells',{}).get(p,{})
             status=cell.get('status','unknown')
@@ -218,10 +226,11 @@ def evaluate(facts,platforms,checks,*,retained=()):
             if not has_text(cell.get('detail')):
                 gaps.append(f'{key}/{p} {status} без наблюдения')
             elif status in ('pass','fail'):
+                if not direct(p,cell):
+                    gaps.append(f'{key}/{p} '+('укажите способ серверной проверки' if p=='backend'
+                                                else 'нет проверки в целевом клиенте'))
+                    continue
                 if p=='backend':
-                    if not has_text(cell.get('method')) or cell['method'] not in SERVER_METHODS:
-                        gaps.append(f'{key}/backend укажите способ серверной проверки')
-                        continue
                     server_seen=True
                 elif cell.get('method')=='e2e':
                     flow_seen=True
@@ -240,7 +249,7 @@ def evaluate(facts,platforms,checks,*,retained=()):
             gaps.append('нет самостоятельной проверки бэкенда')
         if scope-{'backend'} and not flow_seen:
             gaps.append('нет сквозной проверки из клиента (method=e2e)')
-    for p in selected:
+    for p in sorted(set(selected)|set(platforms or ())):
         if not any(p in clients for clients in planned.values()):
             gaps.append(p+' вне плана')
     for key,check in checks.items():
@@ -261,14 +270,81 @@ def evaluate(facts,platforms,checks,*,retained=()):
 def verify_fix(item):
     status=history.clean(item.get('status'))
     need(status in qa.STATUSES,'Сверьте статус ретеста.')
+    if 'unstable' in item:
+        need(type(item['unstable']) is bool,'Проверьте признак нестабильности.')
+    if item.get('unstable') or 'attempts' in item or 'occurrences' in item:
+        n,hits=item.get('attempts'),item.get('occurrences')
+        need(type(n) is int and type(hits) is int and 0<=hits<=n and n>0,
+             'Укажите число валидных попыток attempts и проявлений occurrences.')
+        need(status not in REOPEN or hits>0,'При воспроизведении число проявлений должно быть положительным.')
+        if status=='Исправлен':
+            need(not hits and (not item.get('unstable') or n>1),
+                 'Нельзя подтвердить исправление при повторении или недостатке попыток.')
     if status=='Исправлен':
         need(item.get('conditionMet') is True and item.get('expectedMet') is True
              and has_text(item.get('build')) and has_text(item.get('note')),
              'Для исправления подтвердите исходное условие и ожидаемый результат на указанной сборке.')
-        if item.get('unstable'):
-            need(type(item.get('attempts')) is int and item['attempts']>1,
-                 'Для нестабильного бага нужны повторные попытки и частота в наблюдении.')
     return status
+
+
+def check_targets(facts,checks,issues,latest,scope):
+    """Check the final outcome of each selected pair before summarizing shared cells."""
+    mode=facts.get('mode')
+    if mode not in ('bug','quick'):
+        return
+    bugs=rows(facts,'issues')
+    if not bugs:
+        need(not facts.get('selectedBugs'),'Не хватает выбранных багов.')
+        return
+    if mode=='quick' and not facts.get('retests') and 'selectedBugs' not in facts:
+        return  # Quick first check, with newly discovered issues.
+    selected=facts.get('selectedBugs',list(issues))
+    need(isinstance(selected,list) and selected and all(isinstance(k,str) for k in selected)
+         and len(set(selected))==len(selected) and set(selected)==set(issues)
+         and (mode!='bug' or len(selected)==1),'Сверьте выбранные ID и режим ретеста.')
+    pairs={}
+    comparisons=set()
+    for bug,(key,info) in zip(bugs,issues.items()):
+        criterion=bug.get('criterion')
+        need(criterion in checks,'Укажите проверку исходного бага '+key)
+        source=bug.get('sourceCheck')
+        if source:
+            need(source.get('id')==criterion,'Связанный критерий другого бага.')
+            if any(c['status'] in ('pass','fail') for c in checks[criterion]['cells'].values()):
+                for field in ('role','precondition','expected'):
+                    if source.get(field):
+                        need(source[field]==checks[criterion].get(field),
+                             f'{criterion} — сверьте исходное условие {field}.')
+        targets=history.retest_targets(bug,info,scope)
+        need(targets,'Уточните платформу для '+key+' или укажите дополнительную проверку.')
+        expected={t.get('systemIndex',t['platform']):t['platform'] for t in targets}
+        actual=latest[key]
+        need(expected=={i:r['platform'] for i,r in actual.items()},
+             'Сверьте исходные конфигурации, ограничения и результаты '+key+'.')
+        for row in actual.values():
+            if 'systemIndex' not in row and row['status']=='Не проверен':
+                comparisons.add((criterion,row['platform']))
+            pairs.setdefault((criterion,row['platform']),[]).append(row['status'])
+    need(set(pairs)=={(k,p) for k,c in checks.items() for p in c['cells']},
+         'Матрица выходит за выбранные пары бага и клиента или не содержит их.')
+    for (key,p),statuses in pairs.items():
+        cell=checks[key]['cells'][p]
+        states=set(statuses)
+        if states & REOPEN:
+            allowed={'fail'}
+        elif states=={'Исправлен'}:
+            allowed={'pass'}
+        elif 'Исправлен' in states:
+            allowed={'partial'}
+        elif states=={'Заблокирован'}:
+            allowed={'blocked'}
+        else:
+            allowed={'unknown','skip','partial'}
+            if (key,p) in comparisons and states=={'Не проверен'}:
+                allowed.add('pass')
+        need(cell['status'] in allowed and has_text(cell.get('detail')) and
+             (cell['status'] not in ('pass','fail') or direct(p,cell)),
+             f'{key}/{p} — результат расходится с наблюдениями ретеста или нет прямой проверки.')
 
 
 def assess_issues(facts,checks,scope,verified,retained=()):
@@ -277,6 +353,8 @@ def assess_issues(facts,checks,scope,verified,retained=()):
     latest={}
     entries=[]
     bugs=rows(facts,'issues')
+    focused=facts.get('mode')=='bug' or facts.get('mode')=='quick' and (
+        facts.get('retests') or 'selectedBugs' in facts)
     for i,bug in enumerate(bugs):
         key=bug.get('id',f'B-{i+1:02d}')
         need(isinstance(key,str) and re.fullmatch(KEY,key) and key not in issues,'Сверьте ID багов.')
@@ -284,7 +362,7 @@ def assess_issues(facts,checks,scope,verified,retained=()):
              key+' — вынесите техническое или попутное замечание в context, за пределы issues.')
         need(bug.get('criterion') is None or isinstance(bug['criterion'],str),'Сверьте criterion '+key)
         need('fixedDuringDevelopment' not in bug,'Статус исправления вычисляется по результатам ретеста.')
-        info=history.systems(bug,facts.get('configurations',{}),scope)
+        info=history.systems(bug,facts.get('configurations',{}),None if focused else scope)
         if 'foundDuringDevelopment' in bug or 'developmentFix' in bug:
             need(facts.get('featureDevelopment') is True and bug.get('foundDuringDevelopment') is True,
                  'Укажите контекст реализации фичи и находку этого прогона.')
@@ -295,6 +373,8 @@ def assess_issues(facts,checks,scope,verified,retained=()):
                 info['developmentFix']=fix
         issues[key]=info
         latest[key]={}
+    unstable={key for key,bug in zip(issues,bugs) if bug.get('unstable') is True}
+    failed_series=set()
     for row in rows(facts,'retests'):
         entry=fields(row,('bug','platform','note','time','build'))
         key=entry.get('bug')
@@ -308,6 +388,10 @@ def assess_issues(facts,checks,scope,verified,retained=()):
             entry['status']=row['status']
         else:
             entry['status']=verify_fix(row)
+            if row.get('unstable'):
+                unstable.add(key)
+            need(entry['status']!='Исправлен' or key not in unstable or row.get('unstable') is True,
+                 'Для нестабильного бага нужны счётчики текущей серии.')
         info=issues[key]
         matches=[i for i,s in enumerate(info['systems']) if s['platform']==history.platform(p)
                  and (p not in history.ANDROID or s.get('osVersion','').split('.')[0]==history.ANDROID[p])]
@@ -322,9 +406,33 @@ def assess_issues(facts,checks,scope,verified,retained=()):
         else:
             # A new client or a legacy bug without a system is not evidence for an original one.
             need(not info.get('foundDuringDevelopment'),'Сверьте исходную конфигурацию '+key)
+        if id(row) not in retained:
+            original=info['systems'][i] if i is not None else None
+            fixed=entry['status']=='Исправлен'
+            actual=history.confirmed_system(original,row.get('system'),p,
+                required=fixed and (focused or row.get('system') is not None))
+            series=(key,i,p,entry.get('build'))
+            if entry['status'] in REOPEN:
+                failed_series.add(series)
+            if fixed and row.get('unstable'):
+                need(series not in failed_series,'Баг повторялся на этой конфигурации и сборке.')
+        else:
+            actual=history.system(row['system']) if 'system' in row else None
+        evidence={k:row[k] for k in ('attempts','occurrences','unstable') if k in row}
+        if id(row) in retained and evidence:
+            verify_fix(dict(evidence,status='Не проверен'))
+        if 'attempts' in evidence:
+            rate=f"Проявления — {row['occurrences']} из {row['attempts']}."
+            entry['note']=' '.join(filter(None,[entry.get('note'),rate]))
+        if actual:
+            evidence['system']=actual
+        if evidence:
+            info.setdefault('retestEvidence',[]).append(dict(
+                index=sum(r['bug']==key for r in entries),**evidence))
         latest[key][i if i is not None else p]=entry
         entries.append(entry)
 
+    check_targets(facts,checks,issues,latest,scope)
     pending=[]
     for bug,(key,info) in zip(bugs,issues.items()):
         cells=checks.get(bug.get('criterion'),{}).get('cells',{})
@@ -344,6 +452,49 @@ def assess_issues(facts,checks,scope,verified,retained=()):
     return issues,entries,pending
 
 
+def project_plan(facts,checks,platforms,review):
+    """Carry every obligation through the bot's public checks schema, even without a run."""
+    by_id={c['id']:c for c in checks}
+    ordered=[]
+    for spec in rows(facts,'plan'):
+        key=spec['id']
+        clients=spec.get('platforms',facts.get('platforms') or platforms or [])
+        c=by_id.pop(key,dict(id=key,name=history.clean(spec.get('name') or key),cells={}))
+        ordered.append(c)
+        invalid=[]
+        for k in ('role','precondition','expected','risk'):
+            if key+' '+k in review['gaps']:
+                invalid.append(k+' — '+(c.get(k) or 'нет подтверждения'))
+            if k!='risk' and spec.get(k):
+                c[k]=history.clean(spec[k])
+        if not has_text(spec.get('expected')):
+            c.pop('expected',None)
+            invalid.append('ожидание не определено')
+        for p in clients:
+            cell=c['cells'].setdefault(p,dict(status='unknown',detail='Нет наблюдения по плану.'))
+            why=invalid.copy()
+            if cell['status']=='na' and not spec.get('na',{}).get(p):
+                why.append('исключение не обосновано в плане')
+            elif cell['status']=='na' and cell.get('detail'):
+                basis=history.clean(spec['na'][p])
+                if basis not in cell['detail']:
+                    cell['detail']=basis+' · '+cell['detail']
+            if cell['status'] in ('pass','fail') and not direct(p,cell):
+                why.append('только диагностика')
+            if not cell.get('detail'):
+                why.append('нет наблюдения')
+            if why:
+                c['cells'][p]=dict(status='unknown',detail=' · '.join(why+[cell.get('detail','')]).strip(' ·'))
+        for p in set(c['cells'])-set(clients):
+            c['cells'][p]=dict(status='unknown',detail='Вне плана. '+c['cells'][p].get('detail',''))
+    for c in by_id.values():
+        for p,cell in c['cells'].items():
+            c['cells'][p]=dict(status='unknown',detail='Вне плана. '+cell.get('detail',''))
+        ordered.append(c)
+    need(len(ordered)<=300,'Слишком много проверок с учётом плана.')
+    checks[:]=ordered
+
+
 def decision(facts,review,checks):
     """Only a complete acceptance run may produce a task-level decision."""
     mode=facts.get('mode','full' if 'plan' in facts or 'verdict' in facts else 'quick')
@@ -358,12 +509,22 @@ def decision(facts,review,checks):
         title={'ok':'Задача принята.','fix':'Нужна доработка.','other':'Приёмка остаётся открытой.'}[verdict]
         if verdict=='ok':
             return title+f' Пройдено {review["passed"]} из {review["required"]} обязательных проверок.'
-        return title+' '+' · '.join(reasons[:6])
+        count=sum(len(c['cells']) for c in checks)
+        summary=title+' '+' · '.join(reasons[:6])
+        if facts.get('plan') and not facts.get('_legacyPlan') and not any(
+                gap.endswith(' вне плана') for gap in review['gaps']):
+            summary+=f' Матрица плана — {count}, исключений — {review["na"]}.'
+        return summary
     need(claimed is None,'Для частичного прогона не указывайте вердикт всей задачи.')
     cells=[cell for c in checks for cell in c['cells'].values()]
     passed=sum(c['status']=='pass' and has_text(c.get('detail')) for c in cells)
     failed=sum(c['status']=='fail' and has_text(c.get('detail')) for c in cells)
-    return (labels[mode]+f'. Пройдено {passed}, с ошибкой {failed}, остальные {len(cells)-passed-failed}. '
+    pending=[c['id']+'/'+p for c in checks for p,v in c['cells'].items()
+             if v['status'] in ('unknown','partial','blocked','skip','note')]
+    gaps=' Без завершённой проверки — '+', '.join(pending)+'.' if pending else ''
+    if mode in ('bug','quick') and any(r.get('status')=='Не проверен' for r in facts.get('retests',[])):
+        gaps+=' Есть неподтверждённые исходные условия.'
+    return (labels[mode]+f'. Пройдено {passed}, с ошибкой {failed}, остальные {len(cells)-passed-failed}.'+gaps+' '
             'Оценка только в пределах прогона.')
 
 
@@ -537,11 +698,17 @@ def bug_case(issue,original):
     return entry
 
 
+def private_values(report):
+    private={report.get(k) for k in ('branch','frontend','backend')}
+    for issue in report['issues']:
+        for system in issue.get('systems',[]):
+            private.add(system.get('branch'))
+    return {v.casefold() for v in private if isinstance(v,str) and len(v)>=4 and not v.isdecimal()}
+
+
 def release_cases(report,facts,sources):
     """Build additional JSON for /test_cases without rendering or persisting Markdown."""
-    private={report.get(k) for k in ('branch','frontend','backend')}
-    private.update(s.get('branch') for b in report['issues'] for s in b.get('systems',[]))
-    private={v.casefold() for v in private if isinstance(v,str) and len(v)>=4 and not v.isdecimal()}
+    private=private_values(report)
     def contains_internal_text(entry):
         values=[*entry['steps'],entry['title'],entry['expected'],entry.get('actual','')]
         return any(key in text.casefold() for key in private for text in values)
@@ -571,6 +738,280 @@ def release_cases(report,facts,sources):
     if bugs or (not material and (report['issues'] or len(report['checks'])==5)):
         material['bugs']=bugs
     return material
+
+
+def needs_handoff(facts):
+    """A quick first check and a quick set of bug retests use the same mode."""
+    mode=facts.get('mode','full' if facts.get('plan') else None)
+    if facts.get('handoff') is False or not facts.get('checks'):
+        return False
+    return mode in ('full','supplement') or (
+        mode=='quick' and 'selectedBugs' not in facts and not facts.get('retests'))
+
+
+def task_assignment(facts,report,*,title=None):
+    """A tester-facing checklist from the validated, possibly merged matrix only."""
+    options=facts.get('handoff',{})
+    need(isinstance(options,dict),'Проверьте поля памятки.')
+    private=private_values(report)
+    private.update(v.casefold() for issue in report['issues'] for s in issue['systems']
+                   for v in (s.get('environment'),s.get('backendEnvironment'),s.get('build'),s.get('appVersion'))
+                   if v and len(v)>=4 and not v.isdecimal())
+    missing=set()
+
+    def clean(value):
+        raw=case_text(value,8000)
+        if not raw or any(key in raw.casefold() for key in private):
+            return ''
+        if re.search(r'(?i)\b(?:api[_-]?key|secret|planfixauth)\s*[:=]|'
+                     r'(?:^|\s)(?:[\\/]{2}|/(?:tmp|var|opt)/)',raw):
+            return ''
+        # Prevent links, HTML and list syntax supplied as user content.
+        return re.sub(r'([\\*\x60_\[\]<>|~])',r'\\\1',raw)
+
+    def required(value,key):
+        text=clean(value)
+        if not text:
+            missing.add(key)
+        return text or 'Нужно уточнить.'
+
+    def lines_for_steps(raw,key):
+        steps=[clean(s) for s in case_steps(raw)]
+        if not steps or not all(steps):
+            missing.add(key)
+            return []
+        return steps
+
+    task=report.get('task')
+    # Only a confirmed link to the main task can supply the tracker origin.
+    link=options.get('planfixUrl')
+    origin=''
+    if link:
+        if task and isinstance(link,str) and re.fullmatch(
+                r'https://yourgoods\.planfix\.ru/task/'+task+r'/?(?:[?#][^\s]*)?',link):
+            origin=link.split('/task/')[0]+'/task/'
+        else:
+            missing.add('planfixUrl')
+
+    def number(value):
+        if not value:
+            return ''
+        return f'[№{value}]({origin}{value})' if origin else '№'+value
+
+    name=clean(report.get('title') or facts.get('title') or title)
+    if not name:
+        missing.add('title')
+    header=' · '.join(filter(None,(number(task),name))) or 'Проверка задачи'
+    lines=['# '+header,'']
+    if facts.get('mode')=='supplement':
+        lines+=['Памятка объединяет прежние проверки и дополнение. Ранее проверенные пункты могли не повторяться.','']
+    for field,label in [('change','Что изменилось'),('risk','Основной риск')]:
+        if options.get(field):
+            lines+=['**'+label+'** — '+required(options[field],field),'']
+
+    block=report.get('testCases',{})
+    saved={row['id']:row for row in block.get('cases',[])}
+    checks={row['id']:row for row in report['checks']}
+    order=options.get('ids',facts.get('caseIds',list(saved)))
+    if not isinstance(order,list) or not all(isinstance(k,str) and k in checks for k in order):
+        missing.add('ids')
+        order=list(saved)
+    # Include the new scenario even if five older cases were already curated.
+    supplement=facts.get('mode')=='supplement'
+    added={row['id'] for row in facts['checks']} if supplement else set()
+    cases=[]
+    gaps=[]
+    seen=set()
+    incomplete={'blocked','unknown','skip','partial','note'}
+    for key in dict.fromkeys([*order,*saved,*checks]):
+        row=checks[key]
+        label=clean(row.get('name')) or clean(key) or 'Сценарий'
+        cells=row['cells']
+        for p,cell in cells.items():
+            if cell['status'] not in incomplete:
+                continue
+            detail=options.get('gaps',{}).get(key,{}).get(p)
+            reason=clean(detail or cell.get('detail'))
+            if not reason:
+                missing.add(key)
+            gaps.append(f'- [ ] **{label} · {qa.PLATFORMS[p]}** — '+(reason or 'Уточните условия проверки.')+
+                        ' Ожидается — '+required(row.get('expected'),key))
+        clients=[qa.PLATFORMS[p] for p,v in cells.items() if v['status'] in ('pass','fail','partial')]
+        if not clients or (len(cases)>=5 and key not in added):
+            continue
+        original=saved.get(key,{})
+        steps=lines_for_steps(row.get('actions') or original.get('steps'),key)
+        expected=required(row.get('expected') or original.get('expected'),key)
+        conditions=[required(row[k],key) for k in ('role','precondition') if row.get(k)]
+        if not steps:
+            gaps.append(f'- [ ] **{label} · {", ".join(clients)}** — уточните шаги. Ожидается — '+expected)
+            continue
+        signature=tuple(s.casefold() for s in [*clients,*conditions,*steps,expected])
+        if signature in seen:
+            continue
+        seen.add(signature)
+        cases.append((key,label,clients,conditions,steps,expected))
+
+    if cases:
+        first='пунктов 1 и 2' if len(cases)>1 else 'пункта 1'
+        lines+=['**Если времени мало**, начните с '+first+'. Остальные пункты остаются открытыми.','']
+    lines+=['Отмечайте выполненные проверки. Отклонение или причину блокировки запишите рядом с пунктом.','']
+    prep=options.get('preparation') or facts.get('casePreparation') or block.get('preparation')
+    if prep:
+        lines+=['## Подготовка','',required(prep,'preparation'),'']
+    if cases:
+        lines+=['## Основные проверки по важности','']
+    for n,(key,label,clients,conditions,steps,expected) in enumerate(cases,1):
+        if n==6:
+            lines+=['## Дополнительные сценарии','']
+        lines+=[f'- [ ] **{n}. {label} · {", ".join(clients)}**  ']
+        if conditions:
+            lines+=['  Условия — '+' · '.join(conditions)+'  ']
+        lines+=['  '+' → '.join(steps)+'  ','  **Ожидается** — '+expected]
+        exception=options.get('exceptions',{}).get(key)
+        if exception:
+            lines[-1]+='  '
+            lines+=['  Допустимо — '+required(exception,key)]
+        lines+=['']
+    if gaps:
+        lines+=['## Что осталось проверить','',*gaps,'']
+    if not cases and not gaps:
+        lines+=['Нет подтверждённых сценариев для самостоятельной проверки.','']
+
+    originals={b['issueId']:b for b in block.get('bugs',[])}
+    lines+=['## Найденные баги','']
+    if not report['issues']:
+        lines+=['В проверенных условиях подтверждённых багов нет.','']
+    for issue in report['issues']:
+        key=issue['id']
+        source=originals.get(key)
+        if source is None:
+            # Never substitute later observations for a missing source on a supplement.
+            missing.add(key)
+            source={} if supplement else issue
+            if re.fullmatch(r'(?i)(исправлен[ао]?|не повторяется|не воспроизводится|пройдено|pass|fixed)[.!]?',
+                            source.get('actual','')):
+                source=dict(source,actual='')
+        badge=clean(key) or 'Баг'
+        if issue.get('planfixId') and issue['planfixId']!=task:
+            badge+=' · '+number(issue['planfixId'])
+        lines+=['### '+badge+' · '+required(issue['title'],key),'']
+        criterion=issue.get('criterion')
+        if criterion in checks:
+            lines+=['Связанная проверка — '+required(checks[criterion]['name'],key)+'.','']
+        systems=[device_label(s,clean) for s in issue['systems']]
+        lines+=['**Где наблюдался** — '+' / '.join(dict.fromkeys(systems)),'']
+        steps=lines_for_steps(source.get('steps'),key)
+        if not steps:
+            lines+=['Шаги нужно уточнить.']
+        groups={}
+        for step in steps:
+            label,sep,rest=step.partition(' — ')
+            if sep and label in _CASE_LABELS.values():
+                groups.setdefault(label,[]).append(rest)
+            else:
+                groups.setdefault('',[]).append(step)
+        for label,group in groups.items():
+            if label:
+                lines+=['',f'**Вариант для клиента · {label}**','']
+            lines+=[f'{n}. {step}' for n,step in enumerate(group,1)]
+        lines+=['','**Ожидалось** — '+required(source.get('expected'),key)+'  ',
+                '**Наблюдалось** — '+required(source.get('actual'),key),'']
+        if issue.get('reproduced'):
+            lines+=['Условия воспроизведения — '+required(issue['reproduced'],key),'']
+        evidence={r['index']:r for r in issue.get('retestEvidence',[])}
+        previous={}
+        for n,r in enumerate(row for row in report['retests'] if row['bug']==key):
+            idx=r.get('systemIndex')
+            device=systems[idx] if idx is not None else qa.PLATFORMS[r['platform']]
+            status=r['status']
+            sample=evidence.get(n,{})
+            if 'attempts' in sample:
+                status+=f" (проявлений {sample['occurrences']} из {sample['attempts']})"
+            previous[idx,r['platform']]=device+' — '+status
+        if previous:
+            lines+=['**Последняя повторная проверка** — '+' / '.join(previous.values()),'']
+        if issue.get('fixedDuringDevelopment'):
+            lines+=['Исправление подтверждено в ходе разработки.','']
+        lines+=['- [ ] Проверено. Результат и число проявлений из всех попыток — __________','']
+    if options.get('cleanup'):
+        lines+=['## После проверки','',required(options['cleanup'],'cleanup'),'']
+    result=dict(cases=len(cases),bugs=len(report['issues']),gaps=len(gaps))
+    if missing:
+        result['missing']=sorted(missing)
+    return '\n'.join(lines),result
+
+
+def device_label(system,clean):
+    """Keep observed device characteristics, excluding software builds and hosts."""
+    kind={'phone':'телефон','tablet':'планшет','server':'сервер'}
+    labels={'android':'Приложение Android','ios':'Приложение iOS'}
+    p=system['platform']
+    parts=[labels.get(p,qa.PLATFORMS.get(p,'Клиент не уточнён')),kind.get(system['deviceType']),
+           clean(system.get('model'))]
+    for name in ('os','browser'):
+        value=clean(system.get(name))
+        version=clean(system.get(name+'Version'))
+        if value or name=='os' and p in labels:
+            parts.append(' '.join(filter(None,(value or qa.PLATFORMS[p],version))))
+    if system.get('viewport'):
+        size=system['viewport']
+        parts.append(f"{size['width']}×{size['height']} CSS px")
+    return ', '.join(filter(None,parts))
+
+
+def publication(payload,platforms=None,*,retained=(),sources=()):
+    """Same checks for preflight and final send. Older history is never a new observation."""
+    data=report(payload,platforms,retained=retained,sources=sources)
+    facts=payload.get('facts',payload)
+    need(not any(b.get('confirmed') is False for b in facts.get('issues',[])),
+         'Неподтверждённое наблюдение нельзя публиковать как баг.')
+    if facts.get('mode')=='regression':
+        need(facts.get('plan'),'Для регресса передайте исходный план.')
+        planned={item['id']:item for item in facts['plan']}
+        for check in facts['checks']:
+            spec=planned.get(check['id'])
+            need(spec and (not spec.get('name') or check['name']==spec['name']) and
+                 set(check['cells'])<=set(spec.get('platforms',facts.get('platforms') or platforms or [])),
+                 'Регресс выходит за состав или названия исходного плана.')
+    checks=matrix(rows(facts,'checks')) if facts.get('retests') else {}
+    projected={r['id']:r['cells'] for r in data['checks']}
+    if checks and facts.get('mode') in ('bug','quick'):
+        need(set(checks)==set(projected) and all(len(c['cells'])==len(projected[key])
+             for key,c in checks.items()),'Сверьте план с выбранными парами ретеста.')
+    cards={b['id']:b for b in data['issues']}
+    latest={}
+    for raw,obs in zip(rows(facts,'retests'),data['retests']):
+        if id(raw) in retained:
+            continue
+        key,p=raw['bug'],raw['platform']
+        card=cards[key]
+        index=obs.get('systemIndex')
+        if obs['status']=='Исправлен':
+            need(raw.get('system'),'Для исправления укажите измеренную систему в retests[].system.')
+            history.confirmed_system(card['systems'][index],raw.get('system'),p,required=True)
+        latest[key,p,index]=obs['status']
+        if obs['status']=='Исправлен' or obs['status'] in REOPEN:
+            cells=projected.get(card.get('criterion'),{})
+            wire='android' if p=='a17' and p not in cells else p
+            need(cells.get(wire,{}).get('status') in ('pass','fail','partial'),
+                 'В итоговой матрице нет прямого наблюдения для '+key+'.')
+    grouped={}
+    for (key,p,_),status in latest.items():
+        criterion=cards[key].get('criterion')
+        need(criterion in checks,'Нет проверки для наблюдения '+key)
+        grouped.setdefault((criterion,p),set()).add(status)
+    for (key,p),statuses in grouped.items():
+        cell=checks[key]['cells'].get(p,{})
+        state=cell.get('status')
+        need(has_text(cell.get('detail')) and
+             (not statuses & REOPEN or state=='fail') and
+             ('Заблокирован' not in statuses or state!='pass') and
+             ('Исправлен' not in statuses or state in ('pass','partial') or
+              state=='fail' and bool(statuses & REOPEN)) and
+             (state not in ('pass','fail') or direct(p,cell)),
+             f'Противоречие наблюдений и матрицы {key}/{p}.')
+    return data
 
 
 def report(payload,platforms=None,*,retained=(),sources=()):
@@ -610,12 +1051,17 @@ def report(payload,platforms=None,*,retained=(),sources=()):
         need(check.get('name') and len(check['name'])<=500 and c['cells'],'Укажите имя проверки и результаты.')
         checks.append(dict(check,id=c['id'],cells=c['cells']))
     review,issues,result['retests']=evaluate(facts,platforms,checked,retained=retained)
-    # The bot returns checks but does not expose the original plan on reread.
-    expectations={x['id']:x.get('expected') for x in facts.get('plan',[])}
-    for check in checks:
-        expected=expectations.get(check['id'])
-        if 'expected' not in check and has_text(expected):
-            check['expected']=history.clean(expected)
+    for raw_row,entry in zip(facts.get('retests',[]),result['retests']):
+        if id(raw_row) not in retained and entry['status']=='Исправлен':
+            need('systemIndex' in entry,'Другой клиент не подтверждает исправление '+entry['bug']+'.')
+    if facts.get('plan'):
+        project_plan(facts,checks,platforms,review)
+    else:
+        for check in checks:
+            for p,cell in check['cells'].items():
+                if cell['status'] in ('pass','fail'):
+                    need(direct(p,cell) and has_text(cell.get('detail')),
+                         'Для результата нужна прямая проверка с наблюдением '+check['id']+'/'+p)
     result['recap']=dict(decision=decision(facts,review,checks))
     # The bot accepts custom cell keys but only knows the Android family for
     # indexed retests on 17. Keep the local version gate above, then use its wire format.
@@ -642,6 +1088,8 @@ def report(payload,platforms=None,*,retained=(),sources=()):
             key=identity(src,prefix,i)
             if group=='issues':
                 item=fields(src,('title','summary','criterion','priority','severity',*DETAILS))
+                if src.get('unstable') is True or any(x.get('unstable') for x in issues[key].get('retestEvidence',[])):
+                    item['unstable']=True
                 if src.get('planfixId') is not None:
                     number=str(src['planfixId'])
                     need(re.fullmatch(TASK,number),'Проверьте номер бага Planfix.')
@@ -655,7 +1103,7 @@ def report(payload,platforms=None,*,retained=(),sources=()):
                      'Укажите текст и адресата вопроса (design или developer).')
             item['id']=key
             for d,part in src.get('variants',{}).items():
-                need(d in DEVICES,'Сверьте устройство варианта.')
+                need(d in DEVICES|{'mobile','backend'},'Сверьте устройство варианта.')
                 item.setdefault('variants',{})[d]=fields(part,DETAILS)
             if group=='issues':
                 need(item.get('actual') or item.get('summary') or any(

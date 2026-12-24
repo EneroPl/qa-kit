@@ -235,10 +235,12 @@ def test_summary(doc, *, exit_code=None,expected=None):
               and doc.get('numTotalTestSuites')==doc.get('numPassedTestSuites')
               and confirmed==doc['numTotalTests']==doc['numPassedTests'] and confirmed>0
               and expected==confirmed)
-    comparison={}
+    comparison={'namesVerified':False,'basis':'names' if names is not None else
+                'count' if expected is not None else 'unverified'}
     if names is not None:
         wanted=Counter(names)
-        comparison=dict(missingNames=sum((wanted-actual).values()),unexpectedNames=sum((actual-wanted).values()))
+        comparison.update(missingNames=sum((wanted-actual).values()),unexpectedNames=sum((actual-wanted).values()),
+                          namesVerified=actual==wanted and bool(wanted))
         complete=complete and actual==wanted
     return {**comparison,'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],'executed':executed,
             'failed': doc['numFailedTests'], 'skipped': skipped, 'expected':expected,

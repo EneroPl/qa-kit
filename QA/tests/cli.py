@@ -73,6 +73,15 @@ with tempfile.TemporaryDirectory() as tmp:
     assert result['verdict']=='other' and result['gaps'] and result['passed']==0
     run['checks']=[dict(id='C1',cells={'pc':dict(status='pass',detail='Б')})]
     assert json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)['verdict']=='ok'
+    card=dict(kind='bug',id='B1',criterion='C1',systems=[dict(platform='pc')],title='Имя',actual='Пусто')
+    scoped=json.loads(invoke('retest-plan',raw=json.dumps(card).encode()).stdout)
+    assert [t['platform'] for t in scoped['targets']]==['pc'] and not scoped['clarify']
+    sample=dict(mode='bug',task='901',issues=[card],checks=[dict(run['checks'][0],name='Имя')],
+                retests=[dict(bug='B1',status='Исправлен',platform='pc',build='42',note='Б',
+                              system=dict(platform='pc'),conditionMet=True,expectedMet=True)])
+    assert json.loads(invoke('preflight',raw=json.dumps(sample).encode()).stdout)['observations']==1
+    assert invoke('preflight',raw=json.dumps(dict(sample,retests=[])).encode()).returncode
+    assert state(home)==start
     result=invoke('coverage','--platforms','pc,backend',raw=json.dumps(run).encode())
     assert json.loads(result.stdout)['verdict']=='other'
     run=dict(backend='API',plan=[dict(id='S1',expected='Б')],
@@ -163,6 +172,44 @@ with tempfile.TemporaryDirectory() as tmp:
                                dict(fixed,systemIndex=1)]).stdout)['count']==1
     assert all(state(home)[file]==value for file,value in start.items())
     print('OK: iOS handoff, host and platform gates, standalone content, partial and empty coverage')
+
+    before_cases=state(home)
+    def task_file(data):
+        response=invoke('task-handoff',raw=json.dumps(dict(facts=data)).encode())
+        assert response.returncode==0,response.stderr
+        return json.loads(response.stdout)
+    example=json.loads((ROOT/'examples/desktop.json').read_text('utf8'))
+    for skip in (sample,dict(sample,mode='quick',selectedBugs=['B1']),dict(sample,mode='quick'),
+                 dict(example,mode='regression'),dict(example,handoff=False),dict(example,checks=[])):
+        assert task_file(skip)=={'needed':False}
+    preview=json.loads(invoke('preflight',raw=json.dumps(example).encode()).stdout)
+    assert preview['handoffPreview']==dict(cases=1,bugs=1,gaps=1)
+    assert state(home)==before_cases
+    result=task_file(example)['handoff']
+    path=Path(result['path'])
+    assert path.parent.samefile(home) and path.name=='Task-Cases-901.md'
+    assert task_file(example)['handoff']==result and 'missing' not in result
+    assert set(state(home))-set(before_cases)=={Path(path.name)}
+    text=path.read_text('utf8')
+    assert 'Вариант для клиента · Android' in text and 'Коснуться названия' in text
+    assert 'Создайте отдельный' in text and 'Удалите только' in text and 'повторите' in text.lower()
+    path.write_text('Ручная заметка','utf8')
+    other=Path(task_file(example)['handoff']['path'])
+    assert other!=path and other.read_text('utf8')==text and path.read_text('utf8')=='Ручная заметка'
+    quick=dict(mode='quick',task='902',title='Цвет',branch='private-name',checks=[
+        dict(id=f'C{i}',name=f'Цвет {i}',actions=[f'Выберите {i}'],expected=f'Виден {i}',
+             cells=dict(pc=dict(status='pass',detail='Видно'))) for i in range(1,4)])
+    options=dict(ids=['C3','C1','C2'],change='Смена оттенка',risk='private-name',
+                 planfixUrl='https://yourgoods.planfix.ru/task/902?x=private',
+                 exceptions={'C3':'Допускается анимация.'},cleanup='token=hidden')
+    result=task_file(dict(quick,handoff=options))['handoff']
+    text=Path(result['path']).read_text('utf8')
+    assert result['missing']==['cleanup','risk'] and result['cases']==3 and not result['bugs']
+    assert 'подтверждённых багов нет' in text and text.index('Цвет 3')<text.index('Цвет 1')
+    assert 'Допускается анимация' in text and '/task/902)' in text and 'private' not in text and 'hidden' not in text
+    assert 'planfixUrl' in task_file(dict(quick,handoff={'planfixUrl':'https://other.invalid/task/902'}))['handoff']['missing']
+    assert invoke('task-handoff',raw=json.dumps(dict(quick,task='../escape')).encode()).returncode
+    print('OK: automatic task handoff, priority, platform variants, exclusions, privacy, repeat and manual edits')
 
     # Time a child without copying any of its input, output, arguments or task data.
     before_time=state(home)

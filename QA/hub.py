@@ -373,8 +373,10 @@ def send(client,payload,files,platforms,*,approved=True):
     need(approved,'Отправка отчёта отключена.')
     if 'continuation' in payload or payload.get('facts',payload).get('mode')=='supplement':
         return supplement(client,payload,files,platforms,preview=False)
-    report=md.report(payload,platforms)
-    return publish_report(client,payload,report,files)
+    report=md.publication(payload,platforms)
+    result=publish_report(client,payload,report,files)
+    result.update(qa.task_handoff(payload.get('facts',payload),report))
+    return result
 
 
 def publish_report(client,payload,report,files,*,strict=False):
@@ -382,7 +384,8 @@ def publish_report(client,payload,report,files,*,strict=False):
     facts=payload.get('facts',payload)
     block=report.get('testCases',{})
     warnings=[]
-    if ('caseIds' in facts or 'casePreparation' in facts) and not block.get('cases'):
+    if (facts.get('mode') not in ('quick','bug','regression') and
+            ('caseIds' in facts or 'casePreparation' in facts) and not block.get('cases')):
         warnings.append('Не удалось собрать пять разных кейсов. Проверьте caseIds, условия, шаги и ожидания.')
     prepared={b['issueId'] for b in block.get('bugs',[])}
     missing=[b['id'] for b in report['issues'] if b['id'] not in prepared]
@@ -425,11 +428,20 @@ def publish_report(client,payload,report,files,*,strict=False):
     return result
 
 
-def item(client,identifier,bug):
+def item(client,identifier,bug,*,criterion=False):
     need(isinstance(bug,str) and re.fullmatch(md.KEY,bug),'Проверьте ID бага.')
-    row=client.request('GET',report_path(identifier)+'/items/'+bug)
+    if criterion:
+        doc=document(client,identifier,'report.json')
+        row=next((r for r in md.rows(doc,'items') if r.get('id')==bug),None)
+    else:
+        row=client.request('GET',report_path(identifier)+'/items/'+bug)
     need(isinstance(row,dict) and row.get('id')==bug and row.get('kind')=='bug',
          'Для ретеста нужен выбранный баг. Вопросы исключены.')
+    if criterion:
+        key=row.get('criterion')
+        match=next((r for r in md.rows(doc,'checks') if key and r.get('id')==key),None)
+        return dict(row,sourceCheck=md.fields(match,('id','name','role','precondition','actions','expected'))
+                    if match else None)
     return row
 
 
@@ -586,7 +598,7 @@ def collect_media(sources,fresh,files):
     return remote,local
 
 
-def supplement(client,payload,files,platforms,*,preview):
+def supplement(client,payload,files,platforms,*,preview,handoff=False):
     from copy import deepcopy
     fresh=deepcopy(payload.get('facts',{}))
     options=payload.get('continuation',{})
@@ -616,7 +628,7 @@ def supplement(client,payload,files,platforms,*,preview):
     for field in ('casePreparation','caseIds'):
         if field in fresh:
             facts[field]=fresh[field]
-    report=md.report(facts,retained=retained,sources=sources)
+    report=md.publication(facts,retained=retained,sources=sources)
     source_ids=[r['id'] for r in sources]
     stamp=digest(packed([source_ids,report]))
     base=sources[0]
@@ -624,6 +636,9 @@ def supplement(client,payload,files,platforms,*,preview):
     if 'caseIds' in fresh or 'casePreparation' in fresh:
         changed |= bool(materials.get('cases') and materials!=base.get('testCases'))
     warnings=history.incomplete(sources,facts,coverage,options)
+    if warnings and coverage['verdict']=='ok':
+        coverage.update(verdict='other',gaps=coverage['gaps']+warnings)
+        report['recap']['decision']='Приёмка остаётся открытой. '+warnings[0]
     if preview:
         info=dict(base=base['id'],additions=source_ids[1:],review=None if warnings else stamp,
                   testCases=dict(ids=[case['id'] for case in materials.get('cases',[])],
@@ -633,10 +648,14 @@ def supplement(client,payload,files,platforms,*,preview):
                   decision=report['recap']['decision'],context=report.get('context',''),
                   removed=removed,limitations=notes,unchanged=not changed and not removed)
         history.clean(qa.inline(info))
+        if handoff:
+            need(not warnings,'Сначала устраните пробелы исходной матрицы в bot preview.')
+            info.update(qa.task_handoff(fresh,report,title=base.get('title')))
         return info
     need(not warnings,'Неполные исходные данные. Проверьте missing в bot preview. Публикации не было.')
     if not changed and not removed:
-        return dict(confirmation(client,base['id']),unchanged=True,opened=False)
+        return dict(confirmation(client,base['id']),unchanged=True,opened=False,
+                    **qa.task_handoff(fresh,report,title=base.get('title')))
     need(options.get('review')==stamp,'Перед отправкой выполните bot preview и сверьте новый состав, ограничения и покрытие.')
     for name,(identifier,mime) in remote.items():
         if name not in media:
@@ -651,7 +670,9 @@ def supplement(client,payload,files,platforms,*,preview):
              str(r.get('rid'))==str(base['rid']) and r.get('tag')==base['tag'] and
              not r.get('sample') and r.get('source')!='planfix'}
     need(current==set(index),'Список отчётов изменился. Повторите сверку через bot preview.')
-    return publish_report(client,payload,report,media,strict=True)
+    result=publish_report(client,payload,report,media,strict=True)
+    result.update(qa.task_handoff(fresh,report,title=base.get('title')))
+    return result
 
 
 def target_filter(bug,task):
@@ -793,6 +814,7 @@ def main(args):
     preview=commands.add_parser('preview',help='Сверить дополнение с полной приёмкой без публикации')
     preview.add_argument('--platforms')
     preview.add_argument('--media-stdin',action='store_true')
+    preview.add_argument('--handoff',action='store_true',help='Выдать памятку по объединённым фактам без отправки')
     commands.add_parser('receipt',help='Сверить квитанцию по requestKey из JSON в stdin')
     commands.add_parser('clear').add_argument('handle')
     for action in ('open','item','media','find','document'):
@@ -800,6 +822,8 @@ def main(args):
         cmd.add_argument('id')
         if action in ('item','media'):
             cmd.add_argument('bug')
+        if action=='item':
+            cmd.add_argument('--criterion',action='store_true',help='Извлечь условия связанной проверки в памяти')
         if action=='media':
             cmd.add_argument('name')
         if action=='find':
@@ -821,7 +845,8 @@ def main(args):
     if a.action in ('send','preview'):
         payload,files=read_input(sys.stdin.buffer,a.media_stdin)
         if a.action=='preview':
-            print(qa.inline(supplement(Client(),payload,files,qa.platform_scope(a.platforms),preview=True)))
+            print(qa.inline(supplement(Client(),payload,files,qa.platform_scope(a.platforms),
+                                       preview=True,handoff=a.handoff)))
             return
         result=send(Client(),payload,files,qa.platform_scope(a.platforms))
         print(qa.inline(result))
@@ -847,7 +872,7 @@ def main(args):
         show(client,a.id)
         result={'opened':True}
     elif a.action=='item':
-        result=item(client,a.id,a.bug)
+        result=item(client,a.id,a.bug,criterion=a.criterion)
     elif a.action=='media':
         result=material(client,a.id,a.bug,a.name)
     elif a.action=='document':

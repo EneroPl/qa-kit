@@ -217,6 +217,10 @@ def exercise_supplements(run_cli,c):
     other=[doc(4,branch='stage'),doc(5,frontend='ui-other'),doc(6,backend='other'),
            doc(7,rid='801',tag='test.2'),doc(8,task='902'),doc(9,source='planfix')]
     s.docs={r['id']:r for r in [doc(1),base,more,*other]}
+    linked=hub.item(c,base['id'],'B-01',criterion=True)
+    assert linked['sourceCheck']['id']=='SPAN-01' and 'cells' not in linked['sourceCheck']
+    assert 'SPAN-10' not in str(linked)
+    reject(hub.item,c,base['id'],'Q-01')
     s.images=images
     prior=s.files
     s.files=images
@@ -231,6 +235,7 @@ def exercise_supplements(run_cli,c):
     assert execute('send')[2] and len(s.keys)==start
     preview,_,error=execute('preview')
     assert not error,error
+    assert 'handoff' not in preview
     assert preview['base']==base['id'] and preview['additions']==[more['id']]
     assert preview['checks']==11 and preview['files']==10 and preview['issues']==1
     assert preview['coverage']['required']==22 and preview['coverage']['passed']==19
@@ -285,6 +290,9 @@ def exercise_supplements(run_cli,c):
         assert not err and result['saved'] and result['reportUrl'].endswith('/r/'+s.id+'/'),err
         browser.assert_called_once()
     assert len(s.keys)==start+1 and sum('/media/' in path for path in s.calls[before:])==10
+    text=Path(result['handoff']['path']).read_text('utf8')
+    assert all(word in text for word in ('Общий календарь','SPAN-02','SPAN-10','B-01'))
+    assert 'Общий календарь исключён' not in text
     sent=s.saved[s.keys[-1]]
     assert sent['recap']['decision'].startswith('Нужна доработка.')
     checks={row['id']:row for row in sent['checks']}
@@ -305,6 +313,7 @@ def exercise_supplements(run_cli,c):
     s.docs[latest['id']]=latest
     repeat,_,err=execute('send')
     assert not err and repeat['unchanged'] and repeat['id']==latest['id'] and len(s.keys)==start+1
+    assert repeat['handoff']['bugs']==1
     assert execute('preview')[0]['unchanged']
     # A separate acceptance can turn green only after its last real gap closes.
     gap=doc(12,checks=[check(9)],context='На телефоне недоступен просмотр. API на второй учётке уточнить.',
@@ -314,9 +323,40 @@ def exercise_supplements(run_cli,c):
     case=deepcopy(payload)
     case['facts']['checks']=[dict(id='SPAN-09',cells={'mobile':cell('pass','Виден период')})]
     case['continuation']=dict(resolved={'SPAN-09':['На телефоне недоступен просмотр.']})
+    legacy=execute('preview',case)[0]
+    assert legacy['missing'] and not legacy['review'] and legacy['coverage']['verdict']=='other'
+    case['continuation']['plan']=[history.scenario_plan(check(9))]
     summary=execute('preview',case)[0]
     assert summary['coverage']['verdict']=='ok' and summary['coverage']['passed']==2
     assert 'недоступен просмотр' not in summary['context'] and 'API на второй' in summary['context']
+    assert len(s.keys)==start+1
+    # Public bot documents expose the matrix, not the original input plan.
+    def roundtrip(facts,changes):
+        saved=hub.md.publication(dict(meta,mode='full',**facts))
+        previous=doc(14,checks=saved['checks'],decision=saved['recap']['decision'])
+        s.docs={previous['id']:previous}
+        request=dict(facts=dict(payload['facts'],checks=changes))
+        return execute('preview',request)[0]
+    complete=[check(i) for i in range(1,8)]
+    facts=dict(plan=[history.scenario_plan(row) for row in complete],checks=deepcopy(complete[:6]))
+    for row in facts['checks']:
+        row['cells']['pc']=cell('blocked','Сессия недоступна')
+    missing=roundtrip(facts,complete[:6])
+    assert missing['checks']==7 and missing['coverage']['required']==14
+    assert missing['coverage']['verdict']=='other' and 'SPAN-07' in missing['decision']
+    assert roundtrip(facts,complete)['coverage']['verdict']=='ok'
+    cond=dict(role='Читатель',precondition='Общий календарь')
+    facts=dict(plan=[dict(history.scenario_plan(complete[0]),**cond),history.scenario_plan(complete[1])],
+               checks=deepcopy(complete[:2]))
+    facts['checks'][0]['role']='Редактор'
+    facts['checks'][1]['cells']['pc']=cell('blocked','Ожидаем доступ')
+    assert roundtrip(facts,complete[1:2])['coverage']['verdict']=='other'
+    assert roundtrip(facts,[dict(complete[0],**cond),complete[1]])['coverage']['verdict']=='ok'
+    facts['checks'][0].update(cond)
+    facts['checks'][0]['cells']['pc']=cell('blocked','Нет доступа')
+    assert roundtrip(facts,complete[:2])['coverage']['verdict']=='other'
+    facts['checks'][0]['cells']['pc']=cell('na','Нет доступа')
+    assert roundtrip(facts,complete[1:2])['coverage']['verdict']=='other'
     assert len(s.keys)==start+1
     del s.docs,s.images
     s.files=prior
@@ -375,7 +415,8 @@ def exercise_cases(run_cli,c):
     multipart,_=send(linked,s.files)
     assert multipart['testCases']==dict(bundle,bugs=[dict(a,planfixId='904'),b])
     assert len(multipart['issues'][0]['attachments'])==2
-    assert 'cases' not in hub.md.report(dict(two,mode='bug'))['testCases']
+    reject(hub.md.report,dict(two,mode='bug'))
+    assert 'cases' not in hub.md.report(dict(two,mode='quick'))['testCases']
     assert 'cases' not in hub.md.report(dict(two,mode='regression'))['testCases']
     for edit in (dict(caseIds=['C-1']*5),dict(checks=task['checks'][:4]),
                  dict(casePreparation='Запустите canary.'),dict(caseIds=['C-1']*4+['unknown'])):
@@ -417,7 +458,15 @@ def exercise_cases(run_cli,c):
     preview,_,err=run_cli(['preview'],hub.packed(more))
     assert not err and preview['review'] and preview['testCases']==dict(ids=selected,bugs=['B1','B2'])
     more['continuation']=dict(review=preview['review'])
-    combined,_=send(more)
+    before=len(s.keys)
+    local,_,err=run_cli(['preview','--handoff'],hub.packed(more))
+    assert not err and len(s.keys)==before
+    combined,delivery=send(more)
+    assert delivery['handoff']==local['handoff']
+    text=Path(delivery['handoff']['path']).read_text('utf8')
+    assert all(x in text for x in ('Смена цвета 6','Смена цвета 7','B1','B2','№904','№905'))
+    assert text.index('Смена цвета 6')<text.index('Смена цвета 4')<text.index('Смена цвета 7')
+    assert text.count('### B1')==1 and 'Непроверенная платформа' not in text
     assert len(combined['checks'])==7
     assert combined['testCases']==multipart['testCases']
     assert combined['issues'][0]['planfixId']=='904'
@@ -515,6 +564,12 @@ def exercise():
         result=run_cli(['send'],hub.packed(example))[0]
         assert s.row['planfixId']=='904'
         page=s.url+'/r/'+s.id+'/'
+        delivery=result.pop('handoff')
+        assert delivery['cases']==1 and delivery['bugs']==1 and delivery['gaps']==1
+        assert 'handoff' not in s.saved[s.keys[-1]]
+        text=Path(delivery['path']).read_text('utf8')
+        assert 'Pixel 7' in text and '№904' in text and 'iPhone' in text
+        assert all(x not in text for x in ('develop','demo API','demo 41','Q-01','3.34.0','вернуться жестом'))
         assert result==dict(saved=True,id=s.id,opened=True,reportUrl=page)
         assert s.saved[s.keys[-1]]['recap']['decision'].startswith('Нужна доработка.')
         before_calls=len(s.calls)
@@ -533,7 +588,10 @@ def exercise():
         browser.assert_not_called()
         s.link=s.url+'/open#'+secrets.token_urlsafe(24)
         browser.side_effect=OSError(s.link)
-        assert not send(example)['opened']
+        with patch.object(qa,'handoff_file',side_effect=OSError()):
+            failure=send(example)
+            assert failure['saved'] and not failure['opened'] and failure['handoffWarning']
+        assert 'handoff' not in send(dict(example,handoff=False))
         browser.side_effect=None
         request=deepcopy(example)
         request['issues'][0]['attachments']=[{'file':'one.jpg','device':'android'}]
@@ -558,6 +616,8 @@ def exercise():
         confirmed=run_cli(['receipt'],hub.packed({'requestKey':result['requestKey']}))[0]
         assert confirmed==dict(saved=True,id=s.id,reportUrl=page) and len(s.keys)==count+2
         clean=dict(task='901',checks=[dict(id='C1',name='Icon',cells={'pc':'pass'})])
+        reject(hub.md.report,clean)
+        clean['checks'][0]['cells']['pc']=dict(status='pass',detail='Значок виден')
         for flags in ([],['--approve']):
             result=run_cli(['send','--platforms','pc',*flags],hub.packed(clean))[0]
             assert result==dict(saved=True,id=s.id,opened=True,reportUrl=page)
@@ -583,9 +643,14 @@ def exercise():
                                              dict(file='two.mp4',device='android',label='После')])
         dev['questions']=[]
         dev['retests']=[dict(bug='B-01',platform=p,build='42',note='Цвет синий',status='Исправлен',
-                             conditionMet=True,expectedMet=True) for p in ('pc','a17')]
+                             system=dict(original,build='42'),conditionMet=True,expectedMet=True)
+                        for p,original in zip(('pc','a17'),dev['issues'][0]['systems'])]
         previous=s.row
-        assert run_cli(['send','--media-stdin'],hub.media_input(dev,s.files))[0]['saved']
+        result=run_cli(['send','--media-stdin'],hub.media_input(dev,s.files))[0]
+        assert result['saved']
+        text=Path(result['handoff']['path']).read_text('utf8')
+        assert 'Цвет стал серым.' in text and 'Исправление подтверждено в ходе разработки' in text
+        assert text.count('### B-01')==1 and 'Исправлен' in text
         item=hub.item(c,s.id,'B-01')
         assert item['foundDuringDevelopment'] and item['fixedDuringDevelopment']
         prepared,=s.saved[s.keys[-1]]['testCases']['bugs']
@@ -658,8 +723,10 @@ with ThreadingHTTPServer(('127.0.0.1',0),Bot) as server,tempfile.TemporaryDirect
     logs=io.StringIO()
     try:
         os.chdir(home)
-        with patch.object(hub,'credential',vault),redirect_stdout(logs),redirect_stderr(logs):
+        with tempfile.TemporaryDirectory() as output, patch.object(qa,'ROOT',Path(output)), \
+             patch.object(hub,'credential',vault),redirect_stdout(logs),redirect_stderr(logs):
             exercise()
+            assert all(p.name.startswith('Task-Cases-') for p in Path(output).iterdir())
         assert not logs.getvalue()
     finally:
         os.chdir(original)
@@ -668,3 +735,4 @@ with ThreadingHTTPServer(('127.0.0.1',0),Bot) as server,tempfile.TemporaryDirect
 print('OK: isolated QA Bot, pairing, revoked credentials, JSON, multipart, idempotency, receipt, open, filters, media integrity, backup')
 print('OK: 10 + SPAN-09, full report, 10 original attachments, previous supplements, gaps, status and duplicate protection')
 print('OK: release cases, late bug registration, original failures, five checks, supplement, JSON and media')
+print('OK: automatic task file, full and unchanged supplements, fixed bugs, offline file errors independent of POST')

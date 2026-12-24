@@ -40,10 +40,11 @@ def platform_scope(value):
     return keys
 
 
-def handoff_file(text,task):
+def handoff_file(text,task,*,prefix='iOS-Check'):
     """Deliver one standalone task. Never overwrite a prior file or write a draft."""
     raw=text.encode('utf8')
-    label='iOS-Check'+('-'+str(task) if task is not None else '')
+    need(task is None or re.fullmatch('[1-9][0-9]{0,9}',str(task)),'Проверьте номер задачи.')
+    label=prefix+('-'+str(task) if task is not None else '')
     for name in (label,label+'-'+hashlib.sha256(raw).hexdigest()[:12]):
         path=ROOT/(name+'.md')
         if path.is_symlink():
@@ -61,7 +62,21 @@ def handoff_file(text,task):
                 path.unlink(missing_ok=True)
                 raise
         return str(path)
-    raise Problem('Не удалось выдать задание на iOS без перезаписи чужого файла.')
+    raise Problem('Не удалось выдать памятку без перезаписи чужого файла.')
+
+
+def task_handoff(facts,report,*,title=None):
+    """Local delivery is independent of the bot's receipt and release materials."""
+    import mdreport
+    if not mdreport.needs_handoff(facts):
+        return {}
+    try:
+        text,summary=mdreport.task_assignment(facts,report,title=title)
+        summary['path']=handoff_file(text,report.get('task'),prefix='Task-Cases')
+        return {'handoff':summary}
+    except (OSError,ValueError,TypeError,AttributeError,IndexError,KeyError):
+        # An already accepted POST must never be retried to recover a local file.
+        return {'handoffWarning':'Не удалось создать памятку. Сверьте данные и доступ к папке QA. Не повторяйте отправку.'}
 
 
 def ios_handoff(args):
@@ -113,6 +128,10 @@ def main(args=None):
     doctor.add_argument('--expected-backend-sha')
     coverage=commands.add_parser('coverage',help='Сверить план с фактами из stdin без отчёта')
     coverage.add_argument('--platforms',default='auto')
+    for command,label in [('retest-plan','Разделить исходные конфигурации выбранных багов до запуска'),
+                          ('task-handoff','Выдать памятку по задаче из фактов без обращения к сервису'),
+                          ('preflight','Проверить факты перед отправкой без сети и файлов')]:
+        commands.add_parser(command,help=label).add_argument('--platforms',default='auto')
     handoff=commands.add_parser('ios-handoff',help='Выдать задание по багам Android для проверки на iOS')
     handoff.add_argument('--platforms',required=True)
     handoff.add_argument('--host',choices=['local','macos','other','unknown'],default='local',
@@ -131,10 +150,35 @@ def main(args=None):
         print(inline(diagnostics.android_ready(a.emulator,a.platform,a.timeout,a.sdk)))
     elif a.command=='ios-handoff':
         print(inline(ios_handoff(a)))
-    elif a.command=='coverage':
+    elif a.command in ('coverage','retest-plan','preflight','task-handoff'):
         import mdreport
+        import history
         data=json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
-        print(inline(mdreport.coverage(data.get('facts',data),platform_scope(a.platforms))))
+        facts=data.get('facts',data)
+        scope=platform_scope(a.platforms)
+        if a.command=='retest-plan':
+            if facts.get('kind')=='bug':
+                facts={'issues':[facts]}
+            result=history.retest_plan(facts,scope)
+        elif a.command=='task-handoff':
+            need('continuation' not in data and facts.get('mode')!='supplement',
+                 'Для дополнения нужна объединённая матрица. Используйте bot preview --handoff.')
+            result={'needed':mdreport.needs_handoff(facts)}
+            if result['needed']:
+                result.update(task_handoff(facts,mdreport.publication(data,scope)))
+        elif a.command=='preflight':
+            need('continuation' not in data and facts.get('mode')!='supplement',
+                 'Для допроверки используйте bot preview.')
+            report=mdreport.publication(data,scope)
+            result=dict(decision=report['recap']['decision'],checks=len(report['checks']),
+                        issues=len(report['issues']),observations=len(report['retests']))
+            if mdreport.needs_handoff(facts):
+                result['handoffPreview']=mdreport.task_assignment(facts,report)[1]
+            if facts.get('plan'):
+                result['coverage']=mdreport.coverage(facts,scope)
+        else:
+            result=mdreport.coverage(facts,scope)
+        print(inline(result))
     elif a.command=='summary':
         print(inline(diagnostics.summary(a.file,exit_code=a.exit_code,expected=a.expected_tests)))
     else:

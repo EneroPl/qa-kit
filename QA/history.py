@@ -96,6 +96,86 @@ def systems(issue,configurations,scope=None):
     return dict(platforms=list(dict.fromkeys(r['platform'] for r in rows)),systems=rows)
 
 
+def client_for(system):
+    if system['platform']=='android':
+        major=system.get('osVersion','').split('.')[0]
+        return next((key for key,v in ANDROID.items() if major==v),'android')
+    return system['platform']
+
+
+def retest_targets(bug,info,scope=None):
+    """Each bug has its own targets. A run-wide filter can only narrow them."""
+    import qa
+    extras=bug.get('extraPlatforms',[])
+    need(isinstance(extras,list) and all(isinstance(p,str) and p in qa.PLATFORMS for p in extras)
+         and len(set(extras))==len(extras),'Сверьте явно запрошенные дополнительные платформы.')
+    rows=[]
+    for i,system in enumerate(info['systems']):
+        p=client_for(system)
+        if p=='unknown' or (scope and p not in scope):
+            continue
+        rows.append(dict(platform=p,systemIndex=i,system=system))
+    for p in extras:
+        need(not scope or p in scope,'Дополнительный клиент вне выбранного охвата.')
+        if not any(t['platform']==p for t in rows):
+            rows.append(dict(platform=p))
+    # Explicit "only 17" is a comparison when the original emulator was older.
+    if not rows and set(scope or ())=={'a17'} and any(client_for(s) in ('a14','a16') for s in info['systems']):
+        rows.append(dict(platform='a17'))
+    return rows
+
+
+def retest_plan(facts,scope=None):
+    """Read only the selected cards. Do not probe devices, the checkout or the network."""
+    import mdreport as md
+    cards=md.rows(facts,'issues')
+    need(cards,'Нужны исходные карточки выбранных багов.')
+    targets=[]
+    clarify=[]
+    selected=facts.get('platforms')
+    if selected:
+        import qa
+        need(isinstance(selected,list) and set(selected)<=set(scope or qa.PLATFORMS),
+             'Проверьте ограничения платформ.')
+        scope=selected
+    for key,card in keyed(cards,'багов').items():
+        need(re.fullmatch(md.KEY,key) and card.get('kind','bug')=='bug','Выберите только баги.')
+        info=systems(card,facts.get('configurations',{}))
+        rows=retest_targets(card,info,scope)
+        if not rows or (not card.get('extraPlatforms') and any(s['platform']=='unknown' for s in info['systems'])):
+            clarify.append(key)
+        for row in rows:
+            p=row['platform']
+            if p in ('a14','a16','android') and not (scope and p in scope):
+                row['checkAndroidChoice']=True
+            targets.append(dict(bug=key,criterion=card.get('criterion'),**row))
+    return dict(targets=targets,clarify=clarify)
+
+
+def confirmed_system(source,actual,platform_key,*,required):
+    """Match the measured configuration, never the old build or the prose of a note."""
+    observed=system(actual) if actual is not None else None
+    if observed:
+        need(observed['platform']==platform(platform_key) and
+             (platform_key not in ANDROID or client_for(observed)==platform_key),
+             'Фактическая система расходится с платформой наблюдения.')
+    if not required:
+        return observed
+    need(source and source['platform']!='unknown','Нет исходной конфигурации для подтверждения исправления.')
+    if observed is None:
+        need(not any(source.get(k) for k in ('browser','model','viewport','osVersion','os')),
+             'Укажите фактически проверенную конфигурацию в retests[].system.')
+        return None
+    for field in ('deviceType','model','os','osVersion','browser','viewport'):
+        expected=source.get(field)
+        if expected and expected!='unknown':
+            value=observed.get(field)
+            if field=='osVersion' and source['platform']=='android' and expected.isdecimal():
+                value=(value or '').split('.')[0]
+            need(value==expected,'Условия ретеста отличаются от исходных ('+field+'). Сохраните ограничение.')
+    return observed
+
+
 def select(report,filters):
     """Apply the entire predicate to the same system. Questions never qualify."""
     need(isinstance(report,dict) and isinstance(report.get('items'),list)
@@ -182,6 +262,14 @@ def restore(doc):
         elif nested:
             need(saved==nested,'Расходится история ретестов '+bug['id'])
         need(not bug.get('history') or saved or nested,'Нет структурированной истории ретеста '+bug['id'])
+        for proof in md.rows(bug,'retestEvidence'):
+            i=proof.get('index')
+            entries=saved or nested
+            need(type(i) is int and 0<=i<len(entries),'Проверьте связь наблюдений с ретестом.')
+            entries[i].update({k:proof[k] for k in ('attempts','occurrences','unstable','system') if k in proof})
+            if 'attempts' in proof and 'occurrences' in proof:
+                rate=f"Проявления — {proof['occurrences']} из {proof['attempts']}."
+                entries[i]['note']=entries[i].get('note','').removesuffix(rate).rstrip()
     for row in facts['retests']:
         if row.get('platform')=='android' and row.get('note','').startswith('Android 17 · '):
             row['platform']='a17'
@@ -208,6 +296,9 @@ def note_parts(value):
     return [v.strip() for v in re.split(r'\n+|(?<=[.!?])\s+',value) if v.strip()]
 
 
+PLAN_SIZE=re.compile(r'Матрица плана — (\d+), исключений — (\d+)\.$')
+
+
 def combine(sources,fresh,options):
     """Merge by scenario/platform and by stable card ID. Never edit input facts."""
     import mdreport as md
@@ -218,9 +309,20 @@ def combine(sources,fresh,options):
     updates={}
     base=sources[0]
     prior=restore(base)
+    legacy=not (base.get('plan') or PLAN_SIZE.search(base.get('decision','')) or
+                base.get('decision','').startswith('Задача принята.'))
+    if legacy:
+        for spec in prior['plan']:
+            spec.pop('na',None)
     if 'plan' in options:
         prior['plan']=deepcopy(md.rows(options,'plan'))
         need(prior['plan'],'Исходный план пуст.')
+        original=keyed(prior['plan'],'плана')
+        for check in prior['checks']:
+            spec=original.get(check['id'],{})
+            need(set(check['cells'])<=set(spec.get('platforms',[])),
+                 'Исходный план пропускает сохранённые проверки '+check['id'])
+        legacy=False
     parts=[prior]+[restore(d) for d in sources[1:]]+[deepcopy(fresh)]
     development=False
     changed=len(sources)>1
@@ -239,6 +341,13 @@ def combine(sources,fresh,options):
                 need(c.get('name'),'Укажите название нового сценария '+key)
                 checks[key]=dict(id=key,cells={})
             current=checks[key]
+            if current.get('name')==key and c.get('name'):
+                current['name']=c['name']
+            # A previous observation cannot attest to the role of this new run.
+            spec=plan.get(key,{}) if part is not prior else supplied.get(key,{})
+            missing=[k for k in ('role','precondition') if spec.get(k) and not c.get(k)]
+            for k in missing:
+                current[k]=spec[k]
             for field in ('name','role','precondition','actions','expected','risk'):
                 if c.get(field):
                     existing=current.get(field)
@@ -250,6 +359,11 @@ def combine(sources,fresh,options):
                 if incoming:
                     need(cell.get('detail'),'Укажите наблюдение '+key+'/'+p)
                     updates.setdefault(key,set()).add(p)
+                if missing and cell['status'] in ('pass','fail'):
+                    cell=dict(status='unknown',detail='Не подтверждено — '+', '.join(missing)+'. '+cell.get('detail',''))
+                if cell['status']=='na' and p not in spec.get('na',{}) and not (
+                        incoming and supplied.get(key,{}).get('na',{}).get(p)):
+                    cell=dict(status='unknown',detail='Нет основания исключения в плане. '+cell.get('detail',''))
                 current['cells'][p]=cell
                 if key in plan and cell['status']!='na':
                     plan[key].get('na',{}).pop(p,None)
@@ -308,7 +422,8 @@ def combine(sources,fresh,options):
             previous=next((r for r in reversed(retests) if r.get('bug')==row.get('bug')
                            and r.get('platform')==row.get('platform') and
                            r.get('systemIndex',0)==row.get('systemIndex',0)),None)
-            if previous is None or any(previous.get(f)!=row.get(f) for f in ('time','status','build','note')):
+            if previous is None or any(previous.get(f)!=row.get(f) for f in
+                                       ('time','status','build','note','attempts','occurrences','system')):
                 retests.append(row)
                 if not incoming:
                     retained.add(id(row))
@@ -322,6 +437,7 @@ def combine(sources,fresh,options):
          'Совпадают ID проверок, багов или вопросов.')
     changed |= before!=(checks,plan,issues,questions,retests,context)
     facts=dict(task=str(base['task']),release=str(base['rid']),mode='full',featureDevelopment=development,
+               _legacyPlan=legacy,
                checks=list(checks.values()),plan=list(plan.values()),issues=list(issues.values()),
                questions=list(questions.values()),retests=retests,context='\n'.join(context))
     for field in ('branch','frontend','backend'):
@@ -337,6 +453,11 @@ def incomplete(sources,facts,coverage,options):
     checks=keyed(facts['checks'],'проверок')
     for doc in sources:
         decision=doc.get('decision','')
+        size=PLAN_SIZE.search(decision)
+        if size:
+            cells=[cell for row in doc['checks'] for cell in row['cells'].values()]
+            if len(cells)!=int(size[1]) or sum(c.get('status')=='na' for c in cells)!=int(size[2]):
+                missing.append('Состав исходной матрицы изменился. Сверьте документ и план.')
         for key,p in re.findall(r'([\w.-]+)/([a-z][\w-]*)',decision):
             if p not in plan.get(key,{}).get('platforms',[]):
                 missing.append(key+'/'+p+' отсутствует в плане и матрице')
@@ -347,14 +468,8 @@ def incomplete(sources,facts,coverage,options):
         if not item.get('expected') and any(v['status'] in ('pass','fail') for v in
                                               checks.get(key,{}).get('cells',{}).values()):
             missing.append(key+' — нет ожидания. Сверьте исходный план.')
-    if coverage['verdict']=='ok' and 'plan' not in options:
-        base=sources[0]
-        decision=base.get('decision','')
-        # No evidence that a previously unrepresented gap was addressed.
-        if decision.startswith(('Приёмка остаётся открытой','Нужна доработка')) and not any(
-            c['status'] not in ('pass','na') for row in base['checks'] for c in row['cells'].values()
-        ) and not base.get('items'):
-            missing.append('Не восстановлена причина прежнего решения. Сверьте исходный план.')
+    if coverage['verdict']=='ok' and facts.get('_legacyPlan'):
+        missing.append('Для положительного решения по прежнему неполному отчёту нужен continuation.plan.')
     return list(dict.fromkeys(missing))
 
 

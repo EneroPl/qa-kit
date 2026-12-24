@@ -130,7 +130,13 @@ row=dict(id='C1',platforms=['pc'],expected='Б')
 good=dict(task='901',frontend='demo 42',backend='API 2',verdict='ok',plan=[row],checks=[check])
 assert md.coverage(good)['verdict']=='ok' and md.report(good)['checks']
 examples=(ROOT/'qa-acceptance/references/example.md').read_text('utf8').split('```json')[1:]
-sample,question,dev=[json.loads(block.split('```')[0]) for block in examples]
+sample,question,dev,focused=[json.loads(block.split('```')[0]) for block in examples]
+assert md.publication(dev)['issues'][0]['fixedDuringDevelopment']
+assert history.retest_plan(focused,['pc'])['targets'][0]['systemIndex']==1
+assert md.publication(focused,['pc'])['retests'][0]['systemIndex']==1
+reject(md.publication,focused)
+# The lower-level projection must also understand older saved observations.
+dev['retests'][0].pop('system')
 assert md.coverage(sample)['verdict']=='fix' and md.report(sample)['recap']['decision'].startswith('Нужна доработка')
 sent=md.report(sample,['a17','a16'])
 assert [s['osVersion'] for s in sent['issues'][0]['systems']]==['17','16']
@@ -206,7 +212,8 @@ fix=dict(status='Исправлен',platform='pc',bug='B',build='demo',note='П
 reject(md.verify_fix,fix)
 fix.update(conditionMet=True,expectedMet=True)
 reject(md.verify_fix,dict(fix,unstable=True,attempts=1))
-md.verify_fix(dict(fix,unstable=True,attempts=3))
+reject(md.verify_fix,dict(fix,unstable=True,attempts=3))
+md.verify_fix(dict(fix,unstable=True,attempts=3,occurrences=0))
 
 # A feature test retains the failure, fixes and evidence even after a green run.
 dev.update(plan=[dict(row,expected='Цвет остаётся синим.')],verdict='ok')
@@ -350,6 +357,94 @@ for part in (pc,cell):
     assert md.coverage(both,full)['verdict']=='fix'
     part.update(status='pass')
 print('OK: platform and acceptance scope, systems, two devices, no inferred iOS, questions excluded, fullstack')
+
+
+def test_retest_scope():
+    firefox=dict(platform='pc',deviceType='desktop',browser='Firefox',viewport={'width':1440,'height':800})
+    mobile=dict(platform='mobile',deviceType='phone',browser='Chrome',viewport={'width':375,'height':800})
+    bug=dict(id='B1',title='Имя пропадает',criterion='C1',actual='Пусто',systems=[firefox])
+    fixed=dict(bug='B1',platform='pc',system=firefox,build='42',note='Имя осталось',status='Исправлен',
+               conditionMet=True,expectedMet=True)
+    cell=dict(status='pass',method='ui',detail='После сохранения видно имя')
+    check=dict(id='C1',name='Имя',cells={'pc':cell})
+    facts=dict(task='901',mode='bug',checks=[check],issues=[bug],retests=[fixed])
+    assert md.publication(facts)['retests'][0]['systemIndex']==0
+    reject(md.publication,dict(facts,issues=[dict(bug,unstable=True)]))
+    reject(md.publication,dict(facts,plan=[dict(id='C1',role='Владелец',expected='Имя',platforms=['pc'])]))
+    reject(md.publication,dict(facts,plan=[dict(id='C1',expected='Имя',platforms=['pc','mobile'])]))
+    reject(md.publication,dict(facts,retests=[]))
+    reject(md.publication,dict(facts,selectedBugs=['B2']))
+    for status in ('blocked','fail','partial'):
+        reject(md.publication,dict(facts,checks=[dict(check,cells={'pc':dict(cell,status=status)})]))
+    reject(md.publication,dict(facts,retests=[dict(fixed,status='Повторяется')]))
+    for edits in (dict(browser='Chrome'),dict(viewport={'width':1280,'height':800}),dict(platform='mobile')):
+        reject(md.publication,dict(facts,retests=[dict(fixed,system=dict(firefox,**edits))]))
+    for edits in (dict(attempts=1,occurrences=0),dict(attempts=5),dict(attempts=3,occurrences=1),
+                  dict(attempts=2,occurrences=False)):
+        reject(md.publication,dict(facts,retests=[dict(fixed,unstable=True,**edits)]))
+    measured=dict(fixed,unstable=True,attempts=10,occurrences=0)
+    out=md.publication(dict(facts,retests=[measured]))
+    assert '0 из 10' in out['retests'][0]['note'] and out['issues'][0]['retestEvidence'][0]['attempts']==10
+    saved=dict(task='901',rid='800',branch='develop',frontend='42',backend='api',retests=out['retests'],
+               items=[dict(out['issues'][0],kind='bug')],checks=out['checks'])
+    new,retained,_,_=history.combine([saved],dict(checks=[check]),{})
+    restored=md.publication(new,retained=retained)
+    assert restored['retests']==out['retests']
+    assert restored['issues'][0]['retestEvidence']==out['issues'][0]['retestEvidence']
+    reject(md.publication,dict(facts,retests=[dict(fixed,status='Повторяется'),measured]))
+    phone=dict(bug,id='B2',criterion='C2',systems=[mobile],variants={'mobile':{'steps':['Коснуться']}})
+    second=dict(check,id='C2',cells={'mobile':cell})
+    more=dict(facts,mode='quick',issues=[bug,phone],checks=[check,second],selectedBugs=['B1','B2'],
+              retests=[fixed,dict(fixed,platform='mobile',bug='B2',system=mobile)])
+    targets=history.retest_plan(more)['targets']
+    assert [(t['bug'],t['platform']) for t in targets]==[('B1','pc'),('B2','mobile')]
+    assert len(md.publication(more)['retests'])==2
+    both=dict(check,cells={'pc':cell,'mobile':cell})
+    reject(md.publication,dict(more,checks=[both,second]),['pc','mobile'])
+    mixed=dict(facts,issues=[dict(bug,systems=[mobile,firefox])])
+    reject(md.publication,mixed)
+    narrowed=md.publication(mixed,['pc'])
+    assert narrowed['retests'][0]['systemIndex']==1 and len(narrowed['issues'][0]['systems'])==2
+    dual=dict(facts,issues=[dict(bug,systems=[firefox,dict(firefox,browser='Chrome')])],
+              retests=[dict(fixed,systemIndex=0),dict(fixed,systemIndex=1,status='Повторяется',
+                       system=dict(firefox,browser='Chrome'),note='Пусто')],
+              checks=[dict(check,cells={'pc':dict(cell,status='fail',detail='Firefox прошёл, Chrome пусто')})])
+    assert len(md.publication(dual)['retests'])==2
+    no_device=dict(issues=[dict(bug,systems=[],variants={'ios':{'steps':['Коснуться']}})])
+    assert history.retest_plan(no_device)==dict(targets=[],clarify=['B1'])
+    old=dict(facts,issues=[dict(bug,systems=[a])],checks=[dict(check,cells={'a17':cell})],
+             retests=[dict(fixed,platform='a17',system={'platform':'a17'},status='Не проверен')])
+    assert 'systemIndex' not in md.publication(old,['a17'])['retests'][0]
+    reject(md.publication,dict(old,retests=[dict(old['retests'][0],status='Исправлен')]),['a17'])
+    physical=dict(facts,issues=[dict(bug,systems=[dict(platform='android',osVersion='15')])],
+                  checks=[dict(check,cells={'android':cell})],
+                  retests=[dict(fixed,platform='android',system={'platform':'android','osVersion':'13'})])
+    reject(md.publication,physical)
+    linked=dict(facts,issues=[dict(bug,sourceCheck=dict(id='C1',role='Редактор'))])
+    reject(md.publication,linked)
+    assert md.publication(dict(linked,checks=[dict(check,role='Редактор')]))
+
+
+test_retest_scope()
+print('OK: retest per issue, original scope, configuration evidence, conflicting statuses and frequency')
+for state in ('pass','fail'):
+    diagnostic=dict(good,verdict='other',checks=[dict(check,cells={
+        'pc':dict(status=state,method='component',detail='Только компонент')})])
+    assert md.coverage(diagnostic)['verdict']=='other'
+    assert md.publication(diagnostic)['checks'][0]['cells']['pc']['status']=='unknown'
+partial=dict(good,mode='regression',plan=[row,dict(row,id='C2')])
+del partial['verdict']
+projected=md.publication(partial)
+reject(md.publication,dict(partial,plan=[]))
+reject(md.publication,dict(partial,plan=[dict(row,name='Другое название')]))
+assert 'android' in md.publication(dict(partial,plan=[dict(row,platforms=['a17'])],
+    checks=[dict(check,cells={'a17':pc})]))['checks'][0]['cells']
+assert 'C2/pc' in projected['recap']['decision'] and 'остальные 1' in projected['recap']['decision']
+assert projected['checks'][1]['cells']['pc']['status']=='unknown'
+without_expectation=dict(good,plan=[dict(id='C1',platforms=['pc'])],
+                         checks=[dict(check,cells={'pc':dict(status='fail',detail='Открылась форма')})])
+assert md.coverage(without_expectation)['verdict']=='other'
+reject(md.publication,dict(good,issues=[dict(id='B1',title='Сомнение',actual='Неясно',confirmed=False)]))
 
 # Only the user-selected emulator. Reject unconfirmed versions without a fallback.
 with patch.object(diagnostics,'android_tool',return_value='adb'), \

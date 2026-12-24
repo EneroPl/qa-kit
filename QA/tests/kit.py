@@ -47,7 +47,8 @@ def main(folder):
     assert binary == package_kit.pack(dict(reversed(list(files.items()))))
     assert kit.unpack(binary) == files
     assert not any('LOCAL.md' in p or '/tasks/' in p or '/regression/' in p for p in files)
-    for name in ('../escape', 'QA/tasks/private.json', 'QA/LOCAL.md', 'QA/qa-acceptance/references/../bad.md'):
+    for name in ('../escape', 'QA/tasks/private.json', 'QA/LOCAL.md', 'QA/Task-Cases-901.md',
+                 'QA/qa-acceptance/references/../bad.md'):
         fails(kit.unpack, package_kit.pack({**files, name: b'unexpected'}))
     fails(kit.version, '01.2.0')
     cli('--tag', 'v0.0.0-invalid', script=QA/'scripts/package_kit.py', bad=True)
@@ -64,7 +65,8 @@ def main(folder):
         fails(kit.fetch)
     paths = ('QA/LOCAL.md', 'QA/.python-path', 'QA/.skill-version', 'QA/tasks/T/history.json',
              'QA/.qa-kit/hub-url', 'QA/.qa-kit/timing.sqlite3', 'QA/Отчёты/T/T-Report.md', 'QA/regression/hub/T/results.md',
-             'QA/Отчёты/T/Report-v1.html', 'QA/regression/index.json', 'QA/archive/a', 'QA/tasks/T/evidence/a')
+             'QA/Отчёты/T/Report-v1.html', 'QA/regression/index.json', 'QA/archive/a', 'QA/tasks/T/evidence/a',
+             'QA/Task-Cases-901.md')
     for name in paths:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)

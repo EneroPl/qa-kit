@@ -19,6 +19,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 import qa
 import hub
+import history
 import journal as j
 import journal_io as api
 import mdreport as md
@@ -105,6 +106,8 @@ def control():
             observation['status']='fail'
             reject(prepare,case)
             case['facts']['checks'][0]['cells']['pc']['status']='fail'
+            reject(prepare,case)
+            case['facts']['issues']=[dict(id='B1',criterion='C1',systems=[PC],title='Лишняя форма',actual='Открыта.')]
             assert api.analyze(j.finish(prepare(case),RID))[0]['failed']==['dialog']
             continue
         if value=='missing':
@@ -168,6 +171,15 @@ def control():
         if event['kind']=='setup' and event['systemIndex']==1:
             event['system']=dict(PC,browser='Chrome')
     assert len(api.analyze(j.finish(prepare(devices),RID)))==2
+    split=deepcopy(devices)
+    next(e for e in split['journal']['events'] if e['kind']=='observe' and e['systemIndex']==1)['status']='fail'
+    split['facts']['checks'][0]['cells']['pc'].update(status='fail',detail='В Chrome открывается форма.')
+    split['facts']['issues']=[dict(id='B1',criterion='C1',systems=[PC],title='Лишняя форма',actual='Открыта.')]
+    reject(prepare,split)  # A Firefox card does not explain the failure in Chrome.
+    split['facts']['issues'][0]['systems']=[dict(PC,browser='Chrome')]
+    outcomes={e['systemIndex']:e for e in prepare(split)['events'] if e['kind']=='decision'}
+    assert outcomes[0]['status']=='pass' and 'B1' not in outcomes[0]['text']
+    assert outcomes[1]['status']=='fail' and 'B1' in outcomes[1]['text']
     log['events'].pop(-2)
     reject(prepare,devices)
     extra=example('supplement')
@@ -200,6 +212,130 @@ def control():
     reject(prepare,dict(data,journal=dict(data['journal'],task='902')))
     reject(prepare,dict(data,journal=dict(data['journal'],mode='bug')))
     print('OK: original plan, actions, transition, retries, controls, evidence, retest scope and privacy')
+
+
+def calendar_case():
+    """Six synthetic scenarios, three clients, one defect across eleven cells."""
+    inputs=example()
+    facts=inputs['facts']
+    facts.update(plan=[],checks=[],handoff={},iosHandoff={'host':'unknown'})
+    log=inputs['journal']=j.start('full',task='901',sources=[SOURCE])
+    j.record(log,'scope','Приёмка календаря.')
+    j.record(log,'setup','Учебная сборка без изменения прокрутки.')
+    secondary={}
+    for case in ('CAL','DAY','SH','SW','ZOOM','FIT'):
+        clients=['android','a17'] if case in ('ZOOM','FIT') else ['pc','android','a17']
+        status='pass' if case in ('SW','FIT') else 'fail'
+        expected='Видно утро.' if status=='fail' else 'Положение сохраняется.'
+        detail='Показана ночь.' if status=='fail' else 'Положение сохранено.'
+        if status=='fail' and case!='CAL':
+            secondary[case]=list(clients)
+        cells={}
+        facts['plan'].append(dict(id=case,expected=expected,platforms=clients))
+        facts['checks'].append(dict(id=case,name='Вход '+case,expected=expected,
+                                    actions=['Открыть '+case],cells=cells))
+        for p in clients:
+            unit=dict(case=case,platform=p)
+            cells[p]=dict(status=status,detail=detail,method='ui')
+            j.record(log,'plan',expected,source='S1',effect='main',**unit)
+            j.record(log,'action','Открыли расписание.',**unit)
+            j.record(log,'observe',detail,status=status,effect='main',**unit)
+    j.record(log,'cleanup','Учебная сессия закрыта.')
+    facts['context']='Исправление пока не включено в проверенную сборку.'
+    facts['issues']=[dict(id='B1',criterion='CAL',relatedChecks=secondary,title='Сетка открывается ночью',
+                          steps=['Открыть расписание'],expected='Видно утро.',actual='Показана ночь.',
+                          systems=[PC,dict(platform='android',osVersion='15'),dict(platform='a17')])]
+    return inputs
+
+
+def failure_control():
+    source=calendar_case()
+    facts=source['facts']
+    report=md.publication(source)
+    links=md.failure_summary(report)
+    assert len(links)==11 and all(ids==['B1'] for ids in links.values())
+    assert 'ZOOM/pc' not in links and 'DAY/a17' in links and 'SH/android' in links
+    assert md.coverage(facts)['failed']==11 and 'unlinkedFailures' not in md.coverage(facts)
+    trace=prepare(source)
+    failed=[e for e in trace['events'] if e['kind']=='decision' and e['status']=='fail']
+    assert trace['complete'] and len(failed)==11 and all('B1' in e['text'] for e in failed)
+    assert len(report['issues'])==1 and report['recap']['decision'].startswith('Нужна доработка.')
+    files=qa.prepare_handoffs(facts,report)
+    no_files={k:v for k,v in facts.items() if k!='iosHandoff'}
+    assert not qa.prepare_handoffs(dict(no_files,handoff=False),report)
+    assert 'DAY · ПК, Android, Android 17' in md.fallback(report,'Недоступен учебный сервер.')
+    task,summary=files['handoff']
+    ios,assignment=files['iosHandoff']
+    assert summary['bugs']==assignment['count']==1 and task.count('### B1')==ios.count('## B1')==1
+    assert all('Вход '+key in task for key in ('DAY','SH','ZOOM'))
+    assert 'Android 17' in ios and 'Показана ночь.' in ios and 'подтверждённых багов нет' not in task
+    assert 'iosHandoff' not in qa.prepare_handoffs(dict(facts,iosHandoff={'host':'macos'}),report)
+    assert 'iosHandoff' not in qa.prepare_handoffs(dict(facts,iosHandoff={'ios':'complete'}),report)
+    partial=dict(facts,iosHandoff=dict(host='other',ios='partial',checked=['B1']))
+    assert not qa.prepare_handoffs(partial,report)['iosHandoff'][1]['count']
+    broken=deepcopy(source)
+    broken['facts'].update(issues=[],questions=[dict(text='Что с поставкой?',to='developer')])
+    assert len(md.coverage(broken['facts'])['unlinkedFailures'])==11
+    reject(md.publication,broken)
+    reject(md.task_assignment,facts,dict(report,issues=[]))
+    reject(qa.prepare_handoffs,facts,dict(report,issues=[]))
+    reject(j.prepare,source,dict(report,issues=[]))
+    # Direct send must repeat preflight, including the journal and local documents.
+    with tempfile.TemporaryDirectory() as scratch, patch.object(qa,'ROOT',Path(scratch)):
+        root=Path(scratch)
+        for cmd in (['preflight'],['task-handoff'],['ios-handoff','--platforms','android,a17','--host','other']):
+            test=subprocess.run([sys.executable,'-B',str(ROOT/'qa.py'),*cmd],input=hub.packed(broken),
+                                capture_output=True,cwd=root)
+            assert test.returncode and b'CAL/pc' in test.stderr and not test.stdout
+        assert not list(root.iterdir())
+    bug=facts['issues'][0]
+    one_missing=deepcopy(facts)
+    one_missing['issues'][0]['relatedChecks']['DAY'].remove('android')
+    one_missing['issues'].append(dict(id='B2',criterion='SH',title='Другое проявление',
+                                      systems=[dict(platform='android',osVersion='15')],actual='Другая ошибка.'))
+    assert md.coverage(one_missing)['unlinkedFailures']==['DAY/android']
+    reject(md.publication,one_missing)
+    for edit in (dict(relatedChecks={}),dict(relatedChecks={'SH':['android']}),
+                 dict(relatedChecks={'SW':['pc']}),dict(criterion='SW',relatedChecks={}),
+                 dict(systems=bug['systems'][:2]),dict(systems=[PC,dict(platform='a17')]),
+                 dict(technical=True),dict(incidental=True),dict(confirmed=False)):
+        reject(md.publication,dict(facts,issues=[dict(bug,**edit)]))
+    mismatch=deepcopy(source)
+    next(e for e in mismatch['journal']['events'] if e['kind']=='observe')['status']='pass'
+    invalid_file=deepcopy(source)
+    invalid_file['facts']['issues'][0]['steps']=[]
+    for wrong in (broken,mismatch,invalid_file):
+        with patch.object(hub.Client,'request') as request,patch.object(qa,'handoff_file') as save:
+            reject(hub.send,hub.Client(),wrong,{},None)
+            request.assert_not_called()
+            save.assert_not_called()
+    assert md.publication(dict(source,journal=False))['issues']
+    reject(md.publication,dict(broken,journal=False))
+    # Metadata survives a Bot round trip. Updating one platform does not remove another.
+    base=dict(report,id=RID,rid='800',task='901',items=[dict(report['issues'][0],kind='bug')])
+    fresh=dict(mode='supplement',checks=[dict(id='DAY',cells={'pc':dict(status='pass',detail='Видно утро.')})])
+    merged,retained,_,_=history.combine([base],fresh,{})
+    new=md.publication(merged,retained=retained,sources=[base])
+    assert new['issues'][0]['relatedChecks']['DAY']==['android','a17']
+    assert len(md.failure_summary(new))==10 and 'iosHandoff' not in qa.prepare_handoffs(fresh,new)
+    assert report['issues'][0]['relatedChecks']['DAY']==['pc','android','a17']
+    fresh['checks'][0]['cells']['pc'].update(status='fail',detail='Другая ошибка.')
+    reject(md.publication,history.combine([base],fresh,{})[0])
+    fresh['checks'][0]['cells']['pc']['detail']='Опять показана ночь.'
+    fresh['issues']=[dict(id='B1',relatedChecks={'DAY':['pc']})]
+    linked=md.publication(history.combine([base],fresh,{})[0])
+    assert len(md.failure_summary(linked))==11 and len(linked['issues'])==1
+    assert set(linked['issues'][0]['relatedChecks']['DAY'])=={'android','a17','pc'}
+    # A gap is neither a failed assertion nor evidence that a defect is absent.
+    for state in ('partial','unknown','blocked','skip','note'):
+        gap=example()
+        gap['facts']['checks'][0]['cells']['pc']['status']=state
+        output=md.publication(gap)
+        assert not output['issues'] and not md.failure_summary(output)
+        assert 'подтверждённых багов нет' not in md.task_assignment(dict(gap['facts'],handoff={}),output)[0]
+        gap['journal']['events'][5]['status']='fail'
+        reject(prepare,gap)
+    print('OK: 11 failures in 16 cells, single linked issue, journal, both handoffs, no unlinked sends, supplements')
 
 
 class Server(BaseHTTPRequestHandler):
@@ -421,6 +557,7 @@ def integration(server,folder):
 
 if __name__=='__main__':
     control()
+    failure_control()
     with ThreadingHTTPServer(('127.0.0.1',0),Server) as s,tempfile.TemporaryDirectory() as temp:
         s.url='http://127.0.0.1:'+str(s.server_port)
         s.token='qa_'+secrets.token_urlsafe(24)

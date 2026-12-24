@@ -254,8 +254,13 @@ def exercise_supplements(run_cli,c):
     assert incomplete['missing'] and not incomplete['review'] and execute('send')[2]
     base['decision']=original
     saved=base['checks'][0].pop('expected')
-    assert execute('preview')[0]['missing'] and execute('send')[2]
+    for action in ('preview','send'):
+        problem=execute(action)[2]
+        assert problem and 'SPAN-01/pc' in problem and len(s.keys)==start,problem
     base['checks'][0]['expected']=saved
+    saved=base['checks'][1].pop('expected')
+    assert execute('preview')[0]['missing'] and execute('send')[2]
+    base['checks'][1]['expected']=saved
     conflict=deepcopy(payload)
     conflict['facts']['issues']=[dict(id='B-01',title='Совсем другой дефект',actual='Факт')]
     assert execute('send',conflict)[2] and len(s.keys)==start
@@ -432,7 +437,8 @@ def exercise_cases(run_cli,c):
     blocked[0]['cells']={'pc':'blocked'}
     assert not hub.md.report(dict(task,checks=blocked))['testCases'].get('cases')
     assert not hub.md.report(dict(task,casePreparation='Возьмите test-server.')).get('testCases',{}).get('cases')
-    for invalid in (dict(steps=[]),dict(actual='',summary='Пересказ'),dict(confirmed=False),
+    reject(hub.md.report,dict(task,issues=[dict(first,confirmed=False)]))
+    for invalid in (dict(steps=[]),dict(actual='',summary='Пересказ'),
                     dict(planfixId='901'),dict(actual='Исправлен.'),dict(steps=['Открыть build-45.']),
                     dict(expected='Требуется сборка 21.')):
         report=hub.md.report(dict(task,issues=[dict(first,**invalid)]))
@@ -560,11 +566,15 @@ def exercise():
         assert '401' in reject(hub.receipt,c,'a'*12)
     s.link=s.url+'/open#'+secrets.token_urlsafe(24)
     example['issues'][0]['planfixId']=904
+    example['iosHandoff']={'host':'unknown'}
     with patch.object(hub,'open_browser') as browser:
         result=run_cli(['send'],hub.packed(example))[0]
         assert s.row['planfixId']=='904'
         page=s.url+'/r/'+s.id+'/'
         delivery=result.pop('handoff')
+        ios=result.pop('iosHandoff')
+        assert ios['count']==1 and 'B-01' in Path(ios['path']).read_text('utf8')
+        assert 'iosHandoff' not in s.saved[s.keys[-1]]
         assert delivery['cases']==1 and delivery['bugs']==1 and delivery['gaps']==1
         assert 'handoff' not in s.saved[s.keys[-1]]
         text=Path(delivery['path']).read_text('utf8')
@@ -726,7 +736,7 @@ with ThreadingHTTPServer(('127.0.0.1',0),Bot) as server,tempfile.TemporaryDirect
         with tempfile.TemporaryDirectory() as output, patch.object(qa,'ROOT',Path(output)), \
              patch.object(hub,'credential',vault),redirect_stdout(logs),redirect_stderr(logs):
             exercise()
-            assert all(p.name.startswith('Task-Cases-') for p in Path(output).iterdir())
+            assert all(p.name.startswith(('Task-Cases-','iOS-Check-')) for p in Path(output).iterdir())
         assert not logs.getvalue()
     finally:
         os.chdir(original)

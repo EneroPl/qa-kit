@@ -360,10 +360,21 @@ def combine(sources,fresh,options):
                     need(cell.get('detail'),'Укажите наблюдение '+key+'/'+p)
                     updates.setdefault(key,set()).add(p)
                 if missing and cell['status'] in ('pass','fail'):
+                    need(cell['status']!='fail',f'{key}/{p} — для провала подтвердите исходную роль и условия.')
                     cell=dict(status='unknown',detail='Не подтверждено — '+', '.join(missing)+'. '+cell.get('detail',''))
                 if cell['status']=='na' and p not in spec.get('na',{}) and not (
                         incoming and supplied.get(key,{}).get('na',{}).get(p)):
                     cell=dict(status='unknown',detail='Нет основания исключения в плане. '+cell.get('detail',''))
+                # Retain untouched links. A new manifestation must be linked again.
+                if cell!=current['cells'].get(p):
+                    for bug in issues.values():
+                        links=bug.get('relatedChecks',{})
+                        if p in links.get(key,[]):
+                            links[key].remove(p)
+                            if not links[key]:
+                                del links[key]
+                            if not links:
+                                bug.pop('relatedChecks')
                 current['cells'][p]=cell
                 if key in plan and cell['status']!='na':
                     plan[key].get('na',{}).pop(p,None)
@@ -386,6 +397,8 @@ def combine(sources,fresh,options):
                 row.setdefault('na',{}).update(spec['na'])
         for group,target in (('issues',issues),('questions',questions)):
             for key,item in keyed(md.rows(part,group),group).items():
+                if group=='issues':
+                    md.related_checks(item)
                 if group=='issues' and item.get('observed'):
                     item.update(systems(item,part.get('configurations',{})))
                     item.pop('observed')
@@ -400,7 +413,11 @@ def combine(sources,fresh,options):
                             need(item[field]==existing[field],'Конфликт карточки '+key+' / '+field+'. Сверьте ID.')
                     for field,value in item.items():
                         if field not in ('attachments','history','retests') and value:
-                            if field=='variants':
+                            if field=='relatedChecks':
+                                for scenario,clients in value.items():
+                                    linked=existing.setdefault(field,{}).setdefault(scenario,[])
+                                    linked.extend(p for p in clients if p not in linked)
+                            elif field=='variants':
                                 existing.setdefault(field,{}).update(value)
                             else:
                                 existing[field]=value

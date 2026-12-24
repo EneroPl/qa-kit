@@ -114,7 +114,8 @@ a=dict(platform='a14',deviceType='phone',model='Pixel 7',environment='custom',br
 b=dict(platform='a16',deviceType='tablet',model='Tablet')
 issue=dict(id='B1',title='Test',actual='Reset',observed=['one','two'],variants={'ios':{'steps':['Tap']}})
 facts=dict(report,issues=[issue],configurations={'one':a,'two':b})
-result=md.report(facts)['issues'][0]
+reject(md.report,facts)  # Android 14/16 cannot explain failures on PC and Android 17.
+result=md.report(dict(facts,issues=[issue,*report['issues']]))['issues'][0]
 assert result['platforms']==['android'] and len(result['systems'])==2
 assert [s['osVersion'] for s in result['systems']]==['14','16']
 assert not {'observed','configurations'} & set(result)
@@ -279,7 +280,8 @@ for change in (dict(retests=[]),dict(issues=[dict(dev['issues'][0],developmentFi
 regressed=deepcopy(dev)
 regressed['checks'][0]['cells']['pc']['status']='fail'
 assert md.coverage(regressed)['verdict']=='fix'
-assert not md.report(dict(regressed,verdict='fix'))['issues'][0]['fixedDuringDevelopment']
+reject(md.report,dict(regressed,verdict='fix'))  # The only observation still says fixed.
+assert not md.report(dict(regressed,verdict='fix',retests=[failure]))['issues'][0]['fixedDuringDevelopment']
 recovered=md.report(dict(dev,retests=[failure,retest]))
 assert len(recovered['retests'])==2 and recovered['issues'][0]['fixedDuringDevelopment']
 mixed=dict(dev,issues=[*dev['issues'],dict(id='B2',title='Другой',actual='Ошибка')])

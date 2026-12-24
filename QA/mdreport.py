@@ -46,7 +46,7 @@ def handoff_text(value):
     return re.sub(r'([\\*\x60_\[\]<>|~])',r'\\\1',text)
 
 
-def ios_assignment(data,platforms,*,partial=False):
+def ios_assignment(data,platforms,*,partial=False,verified=False):
     """Render an independent assignment from this run only, without the report or media."""
     need(isinstance(data,dict) and isinstance(data.get('bugs'),list),'Передайте список bugs для iOS.')
     task=data.get('task')
@@ -108,7 +108,8 @@ def ios_assignment(data,platforms,*,partial=False):
         variants.setdefault(body,set()).add(p)
 
     if not groups:
-        lines.extend(['Подтверждённых ошибок Android, ожидающих проверки на iOS, нет. '
+        lines.extend(['По текущим наблюдениям Android нет отдельных заданий для iOS.'
+                      if verified else 'В переданном списке нет заданий. Полнота списка не проверена.',
                       'Это не подтверждает работу приложения на iOS.',''])
         return '\n'.join(lines),0
     lines.extend(['Проверьте, повторяются ли в приложении iOS ошибки, обнаруженные на Android.','',
@@ -135,6 +136,52 @@ def ios_assignment(data,platforms,*,partial=False):
     lines.extend(f'| {handoff_text(key)} | | | |' for key in groups)
     lines.append('')
     return '\n'.join(lines),len(groups)
+
+
+def ios_from_report(facts,report,options,*,title=None):
+    """Use only Android cells actually checked now, even on a merged report."""
+    from diagnostics import host_os
+    need(isinstance(options,dict) and options.keys()<={'host','ios','checked','limitations'},
+         'Для iOS используйте те же факты проверки. Отдельный список багов не нужен.')
+    host=options.get('host','local')
+    ios=options.get('ios','none')
+    checked=options.get('checked',[])
+    need(host in ('local','macos','other','unknown') and ios in ('none','partial','complete')
+         and isinstance(checked,list) and all(isinstance(key,str) for key in checked)
+         and (not checked or ios=='partial'),'Проверьте охват iOS.')
+    fresh={(row.get('id',f'C-{i+1:02d}'),p) for i,row in enumerate(facts['checks'])
+           for p in row['cells'] if p in qa.ANDROID}
+    fresh={pair for pair,cell in logical_cells(report) if pair in fresh and cell['status'] not in ('na','skip')}
+    if not fresh or ios=='complete' or host=='macos' or (host=='local' and host_os()=='macOS'):
+        return None
+    links=failure_links(report)
+    active={(key,pair[1]) for pair,ids in links.items() if pair in fresh for key in ids}
+    need(set(checked)<={key for key,p in active},'Сверьте уже проверенные на iOS баги.')
+    rows_by_id={bug['id']:bug for bug in report['issues']}
+    jobs=[]
+    for key,p in sorted(active):
+        if key in checked:
+            continue
+        issue=rows_by_id[key]
+        variants=issue.get('variants',{})
+        values=dict(issue)
+        for device in ('all','app','android'):
+            values.update(variants.get(device,{}))
+        # Only the steps can come from a portable iOS variant. The observation stays Android's.
+        steps=variants.get('ios',{}).get('steps') or values.get('steps')
+        if isinstance(steps,str):
+            steps=[s.strip() for s in steps.splitlines() if s.strip()]
+        need(steps and values.get('actual') and values.get('expected'),
+             key+' — для передачи на iOS уточните шаги, ожидание и факт на Android.')
+        jobs.append(dict(id=key,platform=p,status='fail',title=issue['title'],steps=steps,
+                         expected=values['expected'],actual=values['actual'],reproduced=values.get('reproduced')))
+    data=dict(task=report.get('task'),title=report.get('title') or facts.get('title') or title or 'Проверка приложения',
+              bugs=jobs,limitations=options.get('limitations'))
+    text,count=ios_assignment(data,{p for _,p in fresh},partial=ios=='partial',verified=True)
+    need(count==len({key for key,p in active}-set(checked)),'Не все баги Android попали в задание для iOS.')
+    warning=('На iOS проверена только часть сценариев.' if ios=='partial' else
+             'Тестирование прошло без проверки приложения на iOS.')
+    return text,dict(needed=True,warning=warning,count=count)
 
 
 def has_text(value):
@@ -170,9 +217,82 @@ def matrix(checks):
     return result
 
 
+def logical_cells(report):
+    """Return the original client keys, including Android 17 before wire translation."""
+    for check in report['checks']:
+        for p,cell in check['cells'].items():
+            if p=='android' and 'a17' not in check['cells'] and cell.get('detail','').startswith('Android 17 · '):
+                p='a17'
+            yield (check['id'],p),cell
+
+
+def related_checks(bug):
+    links=bug.get('relatedChecks',{})
+    need(isinstance(links,dict) and len(links)<=300,'Проверьте relatedChecks у бага.')
+    for key,clients in links.items():
+        need(isinstance(key,str) and re.fullmatch(KEY,key) and key!=bug.get('criterion')
+             and isinstance(clients,list) and clients and all(isinstance(p,str) and p in qa.PLATFORMS for p in clients)
+             and len(clients)==len(set(clients)),'Для связанных проверок укажите другой ID и точные платформы без повторов.')
+    return links
+
+
+def failure_links(report,*,strict=True):
+    """Validate each failed cell, not merely the presence of a bug somewhere in the report."""
+    cells=dict(logical_cells(report))
+    failed={pair:set() for pair,cell in cells.items() if cell['status']=='fail' and direct(pair[1],cell)}
+    latest={}
+    for row in report.get('retests',[]):
+        p=row['platform']
+        if p=='android' and row.get('note','').startswith('Android 17 · '):
+            p='a17'
+        latest.setdefault((row['bug'],p),{})[row.get('systemIndex')]=row['status']
+    for bug in report['issues']:
+        if bug.get('confirmed') is False:
+            continue
+        primary=bug.get('criterion')
+        extra=related_checks(bug)
+        key=bug['id']
+        need(not extra or primary,key+' — укажите основной criterion.')
+        for case,clients in extra.items():
+            for p in clients:
+                need(not strict or (case,p) in failed,f'{key} — проверьте связь с {case}/{p}. Нужен действующий fail.')
+        for (case,p),ids in failed.items():
+            if case!=primary and p not in extra.get(case,[]):
+                continue
+            # Different devices of the same family can disagree. An old fixed card
+            # is not evidence of a current failure, nor is an untested variant.
+            statuses=latest.get((key,p),{})
+            if statuses:
+                matches=bool(set(statuses.values()) & REOPEN)
+            elif p=='android':
+                matches=any(s['platform']=='android' and (history.client_for(s)=='android' or
+                            (case,history.client_for(s)) not in cells) for s in bug['systems'])
+            else:
+                matches=any(history.client_for(s)==p for s in bug['systems'])
+            if matches and not bug.get('fixedDuringDevelopment'):
+                ids.add(key)
+            elif strict and case!=primary:
+                raise qa.Problem(f'{key} — нет подтверждения на {case}/{p}. Сверьте systems и ретест.')
+    missing=[case+'/'+p for (case,p),ids in failed.items() if not ids]
+    need(not strict or not missing,'Без карточки подтверждённого бага остались '+', '.join(missing)+
+         '. Сверьте criterion, relatedChecks и конфигурации воспроизведения. Публикация остановлена.')
+    return failed
+
+
+def failure_summary(report):
+    return {case+'/'+p:sorted(ids) for (case,p),ids in failure_links(report).items()}
+
+
 def coverage(facts,platforms=None):
     """Compare an independently chosen scope with this run. No Markdown or I/O."""
-    return evaluate(facts,platforms,matrix(rows(facts,'checks')))[0]
+    checks=matrix(rows(facts,'checks'))
+    result,issues,entries=evaluate(facts,platforms,checks)
+    cards=[dict(bug,**info,id=key) for bug,(key,info) in zip(rows(facts,'issues'),issues.items())]
+    links=failure_links(dict(checks=list(checks.values()),issues=cards,retests=entries),strict=False)
+    missing=[case+'/'+p for (case,p),ids in links.items() if not ids]
+    if missing:
+        result['unlinkedFailures']=missing
+    return result
 
 
 def evaluate(facts,platforms,checks,*,retained=()):
@@ -751,6 +871,7 @@ def needs_handoff(facts):
 
 def task_assignment(facts,report,*,title=None):
     """A tester-facing checklist from the validated, possibly merged matrix only."""
+    failure_links(report)
     options=facts.get('handoff',{})
     need(isinstance(options,dict),'Проверьте поля памятки.')
     private=private_values(report)
@@ -881,7 +1002,8 @@ def task_assignment(facts,report,*,title=None):
     originals={b['issueId']:b for b in block.get('bugs',[])}
     lines+=['## Найденные баги','']
     if not report['issues']:
-        lines+=['В проверенных условиях подтверждённых багов нет.','']
+        lines+=['Часть условий осталась без результата. Сверьте открытые проверки выше.' if gaps else
+                'В проверенных условиях подтверждённых багов нет.','']
     for issue in report['issues']:
         key=issue['id']
         source=originals.get(key)
@@ -899,6 +1021,9 @@ def task_assignment(facts,report,*,title=None):
         criterion=issue.get('criterion')
         if criterion in checks:
             lines+=['Связанная проверка — '+required(checks[criterion]['name'],key)+'.','']
+        for other,clients in issue.get('relatedChecks',{}).items():
+            lines+=['Также проявляется — '+required(checks[other]['name'],key)+' ('+
+                    ', '.join(qa.PLATFORMS[p] for p in clients)+').','']
         systems=[device_label(s,clean) for s in issue['systems']]
         lines+=['**Где наблюдался** — '+' / '.join(dict.fromkeys(systems)),'']
         steps=lines_for_steps(source.get('steps'),key)
@@ -964,8 +1089,6 @@ def publication(payload,platforms=None,*,retained=(),sources=()):
     """Same checks for preflight and final send. Older history is never a new observation."""
     data=report(payload,platforms,retained=retained,sources=sources)
     facts=payload.get('facts',payload)
-    need(not any(b.get('confirmed') is False for b in facts.get('issues',[])),
-         'Неподтверждённое наблюдение нельзя публиковать как баг.')
     if facts.get('mode')=='regression':
         need(facts.get('plan'),'Для регресса передайте исходный план.')
         planned={item['id']:item for item in facts['plan']}
@@ -1049,13 +1172,18 @@ def report(payload,platforms=None,*,retained=(),sources=()):
         need(not c.get('attachments') and not c.get('media'),'Вложения допустимы у бага или вопроса.')
         check=fields(c,('name','actions','expected','role','precondition'))
         need(check.get('name') and len(check['name'])<=500 and c['cells'],'Укажите имя проверки и результаты.')
-        checks.append(dict(check,id=c['id'],cells=c['cells']))
+        checks.append(dict(check,id=c['id'],cells=c['cells'].copy()))
     review,issues,result['retests']=evaluate(facts,platforms,checked,retained=retained)
     for raw_row,entry in zip(facts.get('retests',[]),result['retests']):
         if id(raw_row) not in retained and entry['status']=='Исправлен':
             need('systemIndex' in entry,'Другой клиент не подтверждает исправление '+entry['bug']+'.')
     if facts.get('plan'):
         project_plan(facts,checks,platforms,review)
+        for check in checks:
+            for p,raw_cell in checked.get(check['id'],{}).get('cells',{}).items():
+                if raw_cell['status']=='fail' and direct(p,raw_cell):
+                    need(check['cells'][p]['status']=='fail',
+                         f"{check['id']}/{p} — провал потерян при сверке с планом. Проверьте условия и наблюдение.")
     else:
         for check in checks:
             for p,cell in check['cells'].items():
@@ -1087,7 +1215,11 @@ def report(payload,platforms=None,*,retained=(),sources=()):
             need(not src.get('media'),'Укажите вложения QA Bot в attachments.')
             key=identity(src,prefix,i)
             if group=='issues':
+                need(src.get('confirmed') is not False,'Неподтверждённое наблюдение нельзя публиковать как баг.')
                 item=fields(src,('title','summary','criterion','priority','severity',*DETAILS))
+                focused=facts.get('mode')=='bug' or facts.get('mode')=='quick' and facts.get('retests')
+                if not focused and related_checks(src):
+                    item['relatedChecks']={k:list(v) for k,v in src['relatedChecks'].items()}
                 if src.get('unstable') is True or any(x.get('unstable') for x in issues[key].get('retestEvidence',[])):
                     item['unstable']=True
                 if src.get('planfixId') is not None:
@@ -1118,6 +1250,7 @@ def report(payload,platforms=None,*,retained=(),sources=()):
                      'Проверьте имя и устройство вложения.')
                 item.setdefault('attachments',[]).append(attachment)
             output.append(item)
+    failure_links(result)
     materials=release_cases(result,facts,sources)
     if materials:
         result['testCases']=materials
@@ -1149,6 +1282,8 @@ def fallback(data,reason):
         for k,label in [('to','Кому'),('reason','Причина'),('criterion','Проверка'),('priority','Приоритет'),
                         ('severity','Важность'),('summary','Описание')]:
             add(label,item.get(k))
+        for case,clients in item.get('relatedChecks',{}).items():
+            add('Также проявляется',case+' · '+', '.join(qa.PLATFORMS[p] for p in clients))
         for env in item.get('systems',[]):
             add('Система',' · '.join(f'{k}={v}' for k,v in env.items()))
         for device,part in [('',item),*item.get('variants',{}).items()]:

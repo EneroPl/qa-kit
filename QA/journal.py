@@ -270,7 +270,7 @@ def assess(events):
             actions[attempt]=n
         if kind=='observe':
             observations.setdefault((attempt,effect),[]).append((n,e))
-            if e['status']=='fail':
+            if e['status']=='fail' or e['status'] in md.REOPEN:
                 failures.append((attempt,n))
         if kind=='gap':
             gaps.append((attempt,n,effect))
@@ -319,6 +319,19 @@ def check_effects(spec,events,platform):
              'В журнале отсутствует или изменён признак '+key+' из плана '+spec['id']+'.')
 
 
+def compatible(source,observed):
+    """Only compare measured fields shared by a bug and this device."""
+    for key in ('platform','deviceType','model','browser','os','osVersion'):
+        a,b=source.get(key),observed.get(key)
+        if not a or not b or 'unknown' in (a,b):
+            continue
+        if key=='osVersion' and observed.get('platform')=='android' and (a.isdecimal() or b.isdecimal()):
+            a,b=a.split('.')[0],b.split('.')[0]
+        if a.casefold()!=b.casefold():
+            return False
+    return True
+
+
 def prepare(payload,report,*,base=None):
     """Verify before the report POST. A failed upload cannot change an accepted report."""
     if 'journal' not in payload or payload['journal'] is False:
@@ -354,6 +367,37 @@ def prepare(payload,report,*,base=None):
             key=unit(event)
             need(key in results,'Журнал содержит сценарий или конфигурацию вне текущей проверки.')
             groups.setdefault(key,[]).append(event)
+    links=md.failure_links(report)
+    cards={row['id']:row for row in report['issues']}
+    failed_units={}
+    for key,(_,status,raw) in results.items():
+        case,p,bug,index=key
+        events=groups.get(key,[])
+        failures=[i for i,e in enumerate(events) if e['kind']=='observe'
+                  and (e.get('status')=='fail' or e.get('status') in md.REOPEN)]
+        if not failures:
+            continue
+        if status=='fail' or status in md.REOPEN:
+            ids=links.get((case,p),set())
+            if bug:
+                ids=ids & {bug}
+            # A shared matrix column can combine a passing and a failing device.
+            # Use the device of the failure, never the next attempt's setup.
+            observed=next((e['system'] for e in reversed(events[:failures[-1]+1])
+                           if 'system' in e and e['kind'] in ('observe','setup','action')),None)
+            if observed:
+                if raw and raw.get('system'):
+                    need(compatible(raw['system'],observed),f'{case}/{p} — в журнале другая система ретеста.')
+                else:
+                    ids={item for item in ids if any(compatible(s,observed) for s in cards[item]['systems'])}
+            need(ids,f'{case}/{p} — провал в журнале расходится с карточкой или системой воспроизведения.')
+            failed_units[key]=ids
+        else:
+            # A prior attempt can fail before a documented change and a new test.
+            later=events[failures[-1]+1:]
+            need(status in ('pass','Исправлен') and any(e['kind']=='change' for e in later),
+                 f'{case}/{p} — в журнале остался провал без соответствующего результата проверки.')
+    failed_cells={key[:2] for key in failed_units}
     complete=bool(log['sources'] and results)
     builds=[]
     for name,label in [('frontend','Клиент'),('backend','API')]:
@@ -372,6 +416,13 @@ def prepare(payload,report,*,base=None):
     for key,(fields,status,raw) in results.items():
         events=groups.get(key,[])
         reasons=assess(events)
+        case,p,bug,index=key
+        if status=='fail' or status in md.REOPEN:
+            need(key in failed_units or (not bug and index is not None and (case,p) in failed_cells),
+                 f'{case}/{p} — журнал не содержит наблюдения о провале на этой конфигурации.')
+            if key not in failed_units:
+                # The aggregate cell failed on another device. Preserve this device's own outcome.
+                status='pass' if not reasons else 'unknown'
         if status in ('pass','Исправлен'):
             check_effects(planned.get(fields['case'],{}),events,fields['platform'])
             need(not reasons,'Нет оснований для положительного результата '+
@@ -385,12 +436,14 @@ def prepare(payload,report,*,base=None):
         if not any(e['kind']=='plan' for e in events) or not any(e['kind']=='action' for e in events):
             complete=False
         if status not in ('pass','Исправлен') and not any(
-                e['kind']=='gap' or e.get('status')=='fail' for e in events):
+                e['kind']=='gap' or e.get('status')=='fail' or e.get('status') in md.REOPEN for e in events):
             record(log,'gap','Нет записи о результате или ограничении.',origin='summary',**fields)
             complete=False
         if raw and raw.get('system'):
             fields['system']=history.system(raw['system'])
         text='Итог по представленным фактам.'
+        if key in failed_units:
+            text+=' Связанные баги — '+', '.join(sorted(failed_units[key]))+'.'
         if raw and 'attempts' in raw:
             text+=f" Проявлений {raw['occurrences']} из {raw['attempts']}."
         record(log,'decision',text,origin='kit',status=status,**fields)

@@ -155,7 +155,8 @@ with tempfile.TemporaryDirectory() as tmp:
     no_bugs=json.loads(handoff([],limitations='Устройство недоступно',task=None).stdout)
     empty=Path(no_bugs['path']).read_text('utf8')
     assert no_bugs['needed'] and not no_bugs['count'] and 'Устройство недоступно' in empty
-    assert 'ожидающих проверки на iOS, нет' in empty and 'Статус на iOS' not in empty
+    assert 'Полнота списка не проверена' in empty and 'Статус на iOS' not in empty
+    assert 'ожидающих проверки на iOS, нет' not in empty
     fixed=dict(bug,status='Исправлен')
     assert not json.loads(handoff([bug,fixed]).stdout)['count']
     assert json.loads(handoff([bug,fixed,dict(bug,status='Повторно открыт')]).stdout)['count']==1
@@ -183,14 +184,25 @@ with tempfile.TemporaryDirectory() as tmp:
     for skip in (sample,dict(sample,mode='quick',selectedBugs=['B1']),dict(sample,mode='quick'),
                  dict(example,mode='regression'),dict(example,handoff=False),dict(example,checks=[])):
         assert task_file(skip)=={'needed':False}
+    example['iosHandoff']={'host':'unknown'}
     preview=json.loads(invoke('preflight',raw=json.dumps(example).encode()).stdout)
+    assert preview['failureLinks']=={'C-01/pc':['B-01'],'C-01/a17':['B-01']}
+    assert preview['iosHandoffPreview']['count']==1
     assert preview['handoffPreview']==dict(cases=1,bugs=1,gaps=1)
     assert state(home)==before_cases
+    for opts in (dict(bugs=[]),dict(issues=[])):
+        assert invoke(*cmd,'a17',raw=json.dumps(dict(example,**opts)).encode()).returncode
+    complete=dict(example,iosHandoff=dict(host='unknown',ios='complete'))
+    assert not json.loads(invoke(*cmd,'a17',raw=json.dumps(complete).encode()).stdout)['needed']
+    assert state(home)==before_cases
+    ios=json.loads(invoke(*cmd,'a17',raw=json.dumps(dict(facts=example)).encode()).stdout)
+    portable=Path(ios['path']).read_text('utf8')
+    assert ios['count']==1 and 'жестом назад' in portable and 'Цвет стал серым' in portable
     result=task_file(example)['handoff']
     path=Path(result['path'])
     assert path.parent.samefile(home) and path.name=='Task-Cases-901.md'
     assert task_file(example)['handoff']==result and 'missing' not in result
-    assert set(state(home))-set(before_cases)=={Path(path.name)}
+    assert set(state(home))-set(before_cases)=={Path(path.name),Path(ios['path']).relative_to(home)}
     text=path.read_text('utf8')
     assert 'Вариант для клиента · Android' in text and 'Коснуться названия' in text
     assert 'Создайте отдельный' in text and 'Удалите только' in text and 'повторите' in text.lower()

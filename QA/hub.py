@@ -387,8 +387,9 @@ def send(client,payload,files,platforms,*,approved=True):
         return supplement(client,payload,files,platforms,preview=False)
     report=md.publication(payload,platforms)
     trace=journal.prepare(payload,report)
+    prepared=qa.prepare_handoffs(payload.get('facts',payload),report)
     result=publish_report(client,payload,report,files)
-    result.update(qa.task_handoff(payload.get('facts',payload),report))
+    result.update(qa.deliver_handoffs(prepared,report.get('task')))
     return with_journal(client,result,trace)
 
 
@@ -653,6 +654,7 @@ def supplement(client,payload,files,platforms,*,preview,handoff=False):
     stamp=digest(packed([source_ids,report]))
     base=sources[0]
     trace=journal.prepare(payload,report,base=base['id'])
+    prepared=qa.prepare_handoffs(fresh,report,title=base.get('title'))
     materials=report.get('testCases',{})
     if 'caseIds' in fresh or 'casePreparation' in fresh:
         changed |= bool(materials.get('cases') and materials!=base.get('testCases'))
@@ -666,19 +668,21 @@ def supplement(client,payload,files,platforms,*,preview,handoff=False):
                                  bugs=[case['issueId'] for case in materials.get('bugs',[])]),
                   missing=warnings,checks=len(facts['checks']),
                   issues=len(facts['issues']),files=len(set(remote)|set(media)),coverage=coverage,
+                  failureLinks=md.failure_summary(report),
                   decision=report['recap']['decision'],context=report.get('context',''),
                   removed=removed,limitations=notes,unchanged=not changed and not removed)
         history.clean(qa.inline(info))
         if trace:
             info['journalPreview']=journal.summary(trace)
+        info.update(qa.handoff_previews(prepared))
         if handoff:
             need(not warnings,'Сначала устраните пробелы исходной матрицы в bot preview.')
-            info.update(qa.task_handoff(fresh,report,title=base.get('title')))
+            info.update(qa.deliver_handoffs(prepared,report.get('task')))
         return info
     need(not warnings,'Неполные исходные данные. Проверьте missing в bot preview. Публикации не было.')
     if not changed and not removed:
         result=dict(confirmation(client,base['id']),unchanged=True,opened=False,
-                    **qa.task_handoff(fresh,report,title=base.get('title')))
+                    **qa.deliver_handoffs(prepared,report.get('task')))
         return with_journal(client,result,trace)
     need(options.get('review')==stamp,'Перед отправкой выполните bot preview и сверьте новый состав, ограничения и покрытие.')
     for name,(identifier,mime) in remote.items():
@@ -695,7 +699,7 @@ def supplement(client,payload,files,platforms,*,preview,handoff=False):
              not r.get('sample') and r.get('source')!='planfix'}
     need(current==set(index),'Список отчётов изменился. Повторите сверку через bot preview.')
     result=publish_report(client,payload,report,media,strict=True)
-    result.update(qa.task_handoff(fresh,report,title=base.get('title')))
+    result.update(qa.deliver_handoffs(prepared,report.get('task')))
     return with_journal(client,result,trace)
 
 

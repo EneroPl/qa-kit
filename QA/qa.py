@@ -65,18 +65,44 @@ def handoff_file(text,task,*,prefix='iOS-Check',extension='.md'):
     raise Problem('Не удалось выдать документ без перезаписи чужого файла.')
 
 
-def task_handoff(facts,report,*,title=None):
-    """Local delivery is independent of the bot's receipt and release materials."""
+def prepare_handoffs(facts,report,*,title=None,task=True,ios=True):
+    """Render both from the same validated snapshot before any report POST or file write."""
     import mdreport
-    if not mdreport.needs_handoff(facts):
-        return {}
-    try:
-        text,summary=mdreport.task_assignment(facts,report,title=title)
-        summary['path']=handoff_file(text,report.get('task'),prefix='Task-Cases')
-        return {'handoff':summary}
-    except (OSError,ValueError,TypeError,AttributeError,IndexError,KeyError):
-        # An already accepted POST must never be retried to recover a local file.
-        return {'handoffWarning':'Не удалось создать памятку. Сверьте данные и доступ к папке QA. Не повторяйте отправку.'}
+    prepared={}
+    if task and mdreport.needs_handoff(facts):
+        prepared['handoff']=mdreport.task_assignment(facts,report,title=title)
+    options=facts.get('iosHandoff',False if facts.get('handoff') is False else {})
+    if ios and options is not False:
+        assignment=mdreport.ios_from_report(facts,report,options,title=title)
+        if assignment:
+            prepared['iosHandoff']=assignment
+    return prepared
+
+
+def handoff_previews(prepared):
+    return {key+'Preview':summary for key,(_,summary) in prepared.items()}
+
+
+def deliver_handoffs(prepared,task):
+    result={}
+    for name,(text,summary) in prepared.items():
+        try:
+            prefix='Task-Cases' if name=='handoff' else 'iOS-Check'
+            result[name]=dict(summary,path=handoff_file(text,task,prefix=prefix))
+        except (OSError,ValueError):
+            # An accepted POST must never be retried to recover a local file.
+            result[name+'Warning']='Не удалось записать памятку. Сверьте доступ к папке QA. Не повторяйте отправку.'
+    return result
+
+
+def local_report(data,scope):
+    import journal
+    import mdreport
+    facts=data.get('facts',data)
+    need('continuation' not in data and facts.get('mode')!='supplement',
+         'Для допроверки используйте bot preview --handoff.')
+    report=mdreport.publication(data,scope)
+    return report,journal.prepare(data,report)
 
 
 def ios_handoff(args):
@@ -88,6 +114,28 @@ def ios_handoff(args):
     if mac or args.ios=='complete' or not ANDROID.intersection(platforms):
         return {'needed':False}
     payload=json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
+    if 'facts' in payload or 'checks' in payload:
+        facts=payload.get('facts',payload)
+        need('bugs' not in payload and 'bugs' not in facts,'Передайте только исходные факты без отдельного bugs.')
+        report,_=local_report(payload,None)
+        opts=facts.get('iosHandoff',{})
+        if opts is False:
+            return {'needed':False}
+        active={p for c in facts['checks'] for p in c['cells'] if p in ANDROID}
+        need(active<=set(platforms),'Не исключайте проверенные версии Android из задания.')
+        need(isinstance(opts,dict),'Проверьте параметры задания на iOS.')
+        opts=opts.copy()
+        if args.host:
+            opts['host']=args.host
+        if args.ios:
+            opts['ios']=args.ios
+        job=mdreport.ios_from_report(facts,report,opts)
+        if not job:
+            return {'needed':False}
+        text,summary=job
+        return dict(summary,path=handoff_file(text,report.get('task')))
+    if args.host is None and diagnostics.host_os()=='macOS':
+        return {'needed':False}
     warning=('На iOS проверена только часть сценариев.' if args.ios=='partial' else
              'Тестирование прошло без проверки приложения на iOS.')
     text,count=mdreport.ios_assignment(payload,platforms,partial=args.ios=='partial')
@@ -138,9 +186,9 @@ def main(args=None):
         commands.add_parser(command,help=label).add_argument('--platforms',default='auto')
     handoff=commands.add_parser('ios-handoff',help='Выдать задание по багам Android для проверки на iOS')
     handoff.add_argument('--platforms',required=True)
-    handoff.add_argument('--host',choices=['local','macos','other','unknown'],default='local',
+    handoff.add_argument('--host',choices=['local','macos','other','unknown'],
                          help='ОС пользователя. Для локальной сессии определяется автоматически')
-    handoff.add_argument('--ios',choices=['none','partial','complete'],default='none',
+    handoff.add_argument('--ios',choices=['none','partial','complete'],
                          help='Фактический охват в приложении iOS')
     summary = commands.add_parser('summary',help='Краткая диагностика лога или JSON от Vitest и Jest')
     source=summary.add_mutually_exclusive_group(required=True)
@@ -169,19 +217,17 @@ def main(args=None):
                  'Для дополнения нужна объединённая матрица. Используйте bot preview --handoff.')
             result={'needed':mdreport.needs_handoff(facts)}
             if result['needed']:
-                result.update(task_handoff(facts,mdreport.publication(data,scope)))
+                report,_=local_report(data,scope)
+                result.update(deliver_handoffs(prepare_handoffs(facts,report,ios=False),report.get('task')))
         elif a.command=='preflight':
             import journal
-            need('continuation' not in data and facts.get('mode')!='supplement',
-                 'Для допроверки используйте bot preview.')
-            report=mdreport.publication(data,scope)
+            report,trace=local_report(data,scope)
             result=dict(decision=report['recap']['decision'],checks=len(report['checks']),
-                        issues=len(report['issues']),observations=len(report['retests']))
-            trace=journal.prepare(data,report)
+                        issues=len(report['issues']),observations=len(report['retests']),
+                        failureLinks=mdreport.failure_summary(report))
             if trace:
                 result['journalPreview']=journal.summary(trace)
-            if mdreport.needs_handoff(facts):
-                result['handoffPreview']=mdreport.task_assignment(facts,report)[1]
+            result.update(handoff_previews(prepare_handoffs(facts,report)))
             if facts.get('plan'):
                 result['coverage']=mdreport.coverage(facts,scope)
         else:

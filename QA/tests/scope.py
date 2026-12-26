@@ -161,6 +161,13 @@ unresolved=dict(with_question,verdict='other',plan=[row,dict(id='C2',platforms=[
 review=md.coverage(unresolved)
 assert review['verdict']=='other' and review['passed']==1 and review['required']==2
 assert not md.report(unresolved)['issues']
+unfounded=dict(id='B1',criterion='C2',title='Запись',actual='Ответ не получен.',platforms=['pc'])
+ambiguous=dict(unresolved,issues=[unfounded])
+reject(md.publication,ambiguous)
+reject(md.publication,dict(facts=ambiguous,journal=False))
+previous=[dict(items=[dict(unfounded,kind='bug')])]
+assert md.publication(ambiguous,sources=previous)['issues'][0]['id']=='B1'
+reject(lambda:md.publication(dict(unresolved,issues=[dict(unfounded,id='B2')]),sources=previous))
 reject(md.report,dict(unresolved,verdict='ok'))
 reject(md.report,dict(unresolved,verdict='fix'))
 for value in ('fail',{'status':'fail'}):

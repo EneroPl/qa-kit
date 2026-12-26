@@ -149,25 +149,51 @@ def start(mode,*,sources=(),base=None,task=None,plan=()):
         log['base']=base
     if task is not None:
         log['task']=str(task)
-    # Expand the agreed plan once, before interaction with the product.
+    add_plan(log,plan)
+    return validate(log)
+
+
+def add_plan(log,plan):
+    """Record new criteria at their actual point of discovery, without rewriting earlier events."""
+    need(isinstance(plan,(list,tuple)) and all(isinstance(row,dict) for row in plan),
+         'Для плана журнала нужен список условий.')
+    events=[]
+    batch=dict(log,events=events)
     for row in plan:
         scope=row.get('platforms')
         need(isinstance(scope,list) and scope,'Укажите платформы исходного плана.')
+        need('expected' not in row or md.has_text(row['expected']),
+             'При неясном требовании опустите expected и укажите пробел в basis.')
+        effects=md.rows(row,'effects')
+        specs=[('main',row)]
+        specs.extend((identifier(extra.get('id')),extra) for extra in effects)
         conditions=' · '.join(safe(row[k]) for k in ('role','precondition') if row.get(k))
         for p in scope:
-            ref=dict(case=row['id'],platform=p,source=row['source'])
+            ref=dict(case=identifier(row.get('id')),platform=p)
+            if 'source' in row:
+                ref['source']=row['source']
             ref.update({k:row[k] for k in ('systemIndex','bug') if k in row})
             if conditions:
-                record(log,'scope',conditions,**ref)
+                record(batch,'scope',conditions,**ref)
             if p in row.get('na',{}):
-                record(log,'scope',row['na'][p],status='na',**ref)
+                record(batch,'scope',row['na'][p],status='na',**ref)
                 continue
-            record(log,'plan',row['expected'],effect='main',phase=row.get('phase','final'),**ref)
-            for extra in row.get('effects',[]):
-                if p in extra.get('platforms',scope):
-                    record(log,'plan',extra['expected'],effect=extra['id'],
-                           phase=extra.get('phase','final'),**ref)
-    return validate(log)
+            if 'expected' not in row:
+                need(not effects,'Отделите проверяемые эффекты от открытого требования.')
+                record(batch,'gap',row.get('basis') or 'Не определено ожидание по требованию.',
+                       effect='main',status='unknown',**ref)
+                continue
+            for effect,spec in specs:
+                if p not in spec.get('platforms',scope):
+                    continue
+                fields=dict(ref,effect=effect)
+                if 'source' in spec:
+                    fields['source']=spec['source']
+                need('source' in fields,'Укажите источник ожидания '+ref['case']+'/'+p+'.')
+                if 'basis' in spec:
+                    record(batch,'scope',spec['basis'],**fields)
+                record(batch,'plan',spec.get('expected'),phase=spec.get('phase','final'),**fields)
+    log['events'].extend(events)
 
 
 def record(log,kind,text,*,origin='manual',**fields):
@@ -314,9 +340,45 @@ def check_effects(spec,events,platform):
     recorded={e['effect']:e for e in events if e['kind']=='plan'}
     for key,expected in declared.items():
         observed=recorded.get(key,{})
+        source=expected.get('source',spec.get('source'))
         need(observed.get('text')==safe(expected.get('expected')) and
+             (source is None or observed.get('source')==source) and
              observed.get('phase','final')==expected.get('phase','final'),
              'В журнале отсутствует или изменён признак '+key+' из плана '+spec['id']+'.')
+
+
+def check_failure(events,pos,spec,added,cases):
+    """A failed observation must test its own requirement, in its own attempt and phase."""
+    found=events[pos]
+    key,p,effect=found['case'],found['platform'],found['effect']
+    label=f'{key}/{p}/{effect}'
+    plan_pos=next((i for i in range(pos-1,-1,-1) if events[i]['kind']=='plan'
+                   and events[i]['effect']==effect),None)
+    plan=events[plan_pos] if plan_pos is not None else None
+    source=plan.get('source') if plan else None
+    need(source and found.get('source',source)==source and
+         plan.get('phase','final')==found.get('phase','final'),
+         label+' — сверьте источник, признак и момент провала с планом.')
+    action=next((i for i in range(pos-1,plan_pos,-1) if events[i]['kind']=='action'
+                 and events[i].get('attempt',1)==found.get('attempt',1)),None)
+    need(action is not None,
+         label+' — нужна проверка после фиксации ожидания в той же попытке.')
+    declared=spec if effect=='main' else next((e for e in md.rows(spec,'effects')
+              if e.get('id')==effect and p in e.get('platforms',[p])),None)
+    need(declared is not None or 'effects' not in spec,label+' — признак вне исходного плана.')
+    if declared is not None:
+        need(declared.get('source',spec.get('source',source))==source and
+             declared.get('expected',plan['text'])==plan['text'] and
+             ('phase' not in declared or declared['phase']==plan.get('phase','final')),
+             label+' — ожидание или источник провала расходится с планом.')
+    if (key,effect) in added or (source in cases and source!=key):
+        previous=next((i for i in range(plan_pos-1,-1,-1) if events[i]['kind']=='plan'
+                       and events[i]['effect']==effect),-1)
+        need(any(e['kind'] in ('scope','change') and e.get('source')==source and
+                 e.get('effect')==effect for e in events[previous+1:action]),
+             label+' — для нового сценария или ссылки на другую проверку укажите основание '
+             'для этой роли, сессии и действия в scope с source и effect. Если правило неясно, '
+             'сохраните наблюдение и уточните требование до регистрации.')
 
 
 def compatible(source,observed):
@@ -369,6 +431,24 @@ def prepare(payload,report,*,base=None):
             groups.setdefault(key,[]).append(event)
     links=md.failure_links(report)
     cards={row['id']:row for row in report['issues']}
+    planned={spec['id']:spec for spec in md.rows(facts,'plan')}
+    cases={key[0] for key in results}
+    # Drivers can record their original checks just in time. A later timestamp
+    # alone is not proof of a changed requirement.
+    added=set()
+    started=changed=False
+    known=set()
+    for event in log['events']:
+        if event['kind']=='action':
+            started=True
+        if event['kind']=='change' and started:
+            changed=True
+        if event['kind']=='plan':
+            pair=(event['case'],event['effect'])
+            if changed and pair not in known:
+                added.add(pair)
+            else:
+                known.add(pair)
     failed_units={}
     for key,(_,status,raw) in results.items():
         case,p,bug,index=key
@@ -378,6 +458,10 @@ def prepare(payload,report,*,base=None):
         if not failures:
             continue
         if status=='fail' or status in md.REOPEN:
+            attempt=events[failures[-1]].get('attempt',1)
+            for pos in failures:
+                if events[pos].get('attempt',1)==attempt:
+                    check_failure(events,pos,planned.get(case,{}),added,cases)
             ids=links.get((case,p),set())
             if bug:
                 ids=ids & {bug}
@@ -412,7 +496,6 @@ def prepare(payload,report,*,base=None):
         if not any(e['kind']==kind and 'at' in e for e in log['events']):
             record(log,'gap','Нет записи этапа '+kind+'.',origin='summary')
             complete=False
-    planned={spec['id']:spec for spec in md.rows(facts,'plan')}
     for key,(fields,status,raw) in results.items():
         events=groups.get(key,[])
         reasons=assess(events)

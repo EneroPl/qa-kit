@@ -401,6 +401,106 @@ def cli(*args,data=None):
     return json.loads(output.getvalue())
 
 
+def requirement_control():
+    """Separate the actual permission from a disputed message in another session."""
+    sources=[dict(id='OWNER',label='Переключение владельцем'),
+             dict(id='RIGHTS',label='Открытие ссылки'),
+             dict(id='COPY',label='Поведение при копировании')]
+    first=dict(id='OWNER',source='OWNER',platforms=['pc'],role='Владелец',expected='Сразу видно изменение.')
+    guest=dict(id='GUEST',source='RIGHTS',platforms=['pc'],role='Гость',expected='Документ недоступен.')
+    editor=dict(id='TEXT',source='COPY',platforms=['pc'],role='Редактор',precondition='Окно открыто заранее.')
+    def scenario(spec,outcome,*,late=True):
+        plan=[first,guest,spec]
+        log=cli('start','full',data=dict(sources=sources,plan=plan[:2] if late else plan,task=901))
+        j.record(log,'scope','Доступ к документу.')
+        j.record(log,'setup','Три независимые сессии.')
+        checks=[]
+        for i,row in enumerate(plan):
+            if late and i==2:
+                j.record(log,'change','В другой сессии сохраняется прежний текст.')
+                log=cli('append',data=dict(journal=log,plan=[spec]))
+            result='pass' if i<2 else outcome
+            detail=['Подсказка сменилась.','Вход отклонён.','При копировании видно прежнее сообщение.'][i]
+            unit=dict(case=row['id'],platform='pc')
+            j.record(log,'action',['Отключить доступ.','Открыть ссылку.','Скопировать ссылку.'][i],**unit)
+            j.record(log,'observe',detail,effect='main',status=result,**unit)
+            checks.append(dict(id=row['id'],name=row['role'],role=row['role'],actions=['Проверить доступ.'],
+                               cells={'pc':dict(status=result,detail=detail)}))
+            if row.get('precondition'):
+                checks[-1]['precondition']=row['precondition']
+        j.record(log,'cleanup','Условия восстановлены.')
+        facts=dict(task='901',mode='full',plan=plan,checks=checks,frontend='demo',backend='api')
+        if outcome=='fail':
+            facts['issues']=[dict(id='B1',title='Старая подсказка',criterion=spec['id'],systems=[PC],
+                                  actual='Прежнее сообщение.',expected=spec['expected'],steps=['Скопировать ссылку.'])]
+        elif outcome=='unknown':
+            facts['questions']=[dict(id='Q1',to='design',text='Когда должна обновиться подсказка в другом окне?',
+                                     reason='Без момента обновления нельзя оценить подсказку.')]
+        return dict(facts=facts,journal=log)
+
+    gap='Не задан срок обновления чужого окна.'
+    unresolved=scenario(dict(editor,basis=gap),'unknown')
+    trace=prepare(unresolved)
+    report=md.publication(unresolved)
+    assert not trace['complete'] and not report['issues'] and len(report['questions'])==1
+    assert report['recap']['decision'].startswith('Приёмка остаётся открытой.')
+    assert [row['cells']['pc']['status'] for row in report['checks']]==['pass','pass','unknown']
+    assert 'expected' not in report['checks'][2]
+    assert gap not in qa.inline(report)
+    assert any(e['kind']=='gap' and e.get('case')=='TEXT' and e['text']==gap for e in trace['events'])
+    assert not any(e['kind']=='plan' and e['case']=='TEXT' for e in trace['events'])
+    assert j.start('full',plan=[dict(id='X',platforms=['pc'])])['events'][0]['kind']=='gap'
+    wrong=dict(editor,source='OWNER',expected='Немедленно сменить текст.')
+    for late in (True,False):
+        sample=scenario(wrong,'fail',late=late)
+        with patch.object(hub.Client,'request') as send,patch.object(qa,'handoff_file') as write:
+            reject(hub.send,hub.Client(),sample,{},None)
+            send.assert_not_called()
+            write.assert_not_called()
+    explicit=dict(editor,expected='К моменту копирования видно ограничение.')
+    reject(prepare,scenario(explicit,'fail'))
+    case=scenario(dict(explicit,basis='Правило копирования действует и для ранее открытого окна.'),'fail')
+    assert prepare(case)['complete']
+    report=md.publication(case)
+    assert report['recap']['decision'].startswith('Нужна доработка.') and md.failure_summary(report)=={'TEXT/pc':['B1']}
+    assert 'ранее открытого окна' not in qa.inline(report) and not report['questions']
+    for bad in (dict(attempt=2),dict(source='OWNER'),dict(phase='transition'),dict(effect='different')):
+        damaged=deepcopy(case)
+        damaged['journal']['events'][-2].update(bad)
+        reject(prepare,damaged)
+    for bad in (dict(source='RIGHTS'),dict(text='Подменённое требование.')):
+        damaged=deepcopy(case)
+        next(e for e in damaged['journal']['events'] if e['kind']=='plan' and e['case']=='TEXT').update(bad)
+        reject(prepare,damaged)
+    # The last valid failure cannot prove an unrelated effect, nor can an afterthought justify the plan.
+    extra=deepcopy(case)
+    events=extra['journal']['events']
+    events.insert(-2,dict(events[-2],effect='unplanned'))
+    reject(prepare,extra)
+    posthoc=deepcopy(case)
+    events=posthoc['journal']['events']
+    reason=next(e for e in events if e['kind']=='scope' and e['text']==case['facts']['plan'][-1]['basis'])
+    events.remove(reason)
+    j.record(posthoc['journal'],'scope',reason['text'],source='COPY',case='TEXT',platform='pc',effect='main')
+    reject(prepare,posthoc)
+    allowed=scenario(dict(editor,expected='При копировании допустимо прежнее сообщение.'),'pass',late=False)
+    assert prepare(allowed)['complete'] and not md.publication(allowed)['issues']
+    # A genuine transition must not be proved by a final snapshot.
+    moment=deepcopy(case)
+    moment['facts']['plan'][-1]['phase']='transition'
+    next(e for e in moment['journal']['events'] if e['kind']=='plan' and e['case']=='TEXT')['phase']='transition'
+    reject(prepare,moment)
+    moment['journal']['events'][-2]['phase']='transition'
+    assert prepare(moment)['complete']
+    original=deepcopy(case['journal'])
+    reject(j.add_plan,case['journal'],[dict(editor,expected=123)])
+    reject(j.add_plan,case['journal'],[dict(editor,effects=[dict(id='test',expected='Известное правило.')])])
+    reject(j.add_plan,case['journal'],None)
+    reject(j.add_plan,case['journal'],[first,dict(editor,expected='Текст.',source='invalid')])
+    assert case['journal']==original
+    print('OK: disputed expectation, cross-session scope, later additions, explicit violation, source and phase')
+
+
 def task_search(s,client,current):
     doc=s.logs[current]
     s.meta=dict(id=RID,task='901',rid='800',tag='v3.34.0')
@@ -558,6 +658,7 @@ def integration(server,folder):
 if __name__=='__main__':
     control()
     failure_control()
+    requirement_control()
     with ThreadingHTTPServer(('127.0.0.1',0),Server) as s,tempfile.TemporaryDirectory() as temp:
         s.url='http://127.0.0.1:'+str(s.server_port)
         s.token='qa_'+secrets.token_urlsafe(24)

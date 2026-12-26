@@ -1209,6 +1209,11 @@ def report(payload,platforms=None,*,retained=(),sources=()):
                 cell['detail']='Android 17 · '+cell['detail']
     if note:
         result['context']='\n'.join(filter(None,(result.get('context'),'Пояснение к проверке — '+note)))
+    # A gap in today's plan cannot justify a new issue or erase an earlier report.
+    undefined={row['id'] for row in rows(facts,'plan') if not has_text(row.get('expected'))}
+    previous={(item['id'],item.get('criterion')) for doc in sources for item in doc['items']
+              if item.get('kind')=='bug'}
+    imported={row['bug'] for row in facts.get('retests',[]) if id(row) in retained}
     for group,prefix in [('issues','B'),('questions','Q')]:
         output=result[group]=[]
         for i,src in enumerate(rows(facts,group)):
@@ -1218,6 +1223,10 @@ def report(payload,platforms=None,*,retained=(),sources=()):
                 need(src.get('confirmed') is not False,'Неподтверждённое наблюдение нельзя публиковать как баг.')
                 item=fields(src,('title','summary','criterion','priority','severity',*DETAILS))
                 focused=facts.get('mode')=='bug' or facts.get('mode')=='quick' and facts.get('retests')
+                criterion=item.get('criterion')
+                need(focused or criterion not in undefined or (key,criterion) in previous or key in imported,
+                     f'{key} — для {criterion} не определено ожидание. Отделите подтверждённое '
+                     'нарушение от открытого вопроса и сверьте план.')
                 if not focused and related_checks(src):
                     item['relatedChecks']={k:list(v) for k,v in src['relatedChecks'].items()}
                 if src.get('unstable') is True or any(x.get('unstable') for x in issues[key].get('retestEvidence',[])):

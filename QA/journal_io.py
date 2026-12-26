@@ -398,8 +398,9 @@ def main(args):
             need(params.keys()<={'sources','task','base','plan'},'Проверьте входные данные журнала.')
             doc=j.start(a.mode,**params)
         else:
-            need(params.keys()=={'journal'},'Ожидается текущий журнал и новые события.')
+            need('journal' in params and params.keys()<={'journal','plan'},'Ожидается текущий журнал и новые события.')
             doc=j.validate(params['journal'])
+            j.add_plan(doc,params.get('plan',[]))
         for event in events:
             j.record(doc,**event)
         print(qa.inline(j.validate(doc)))

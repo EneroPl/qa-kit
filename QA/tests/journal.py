@@ -65,13 +65,25 @@ def demo_audit(case='C1',role='Редактор',branch='',roles=None):
     return audit
 
 
-def example(mode='full',*,unit=UNIT,audit=None,expected='Время сохранено, форма закрыта.'):
+def example(mode='full',*,unit=UNIT,audit=None,expected='Время сохранено, форма закрыта.',supervised=False):
     if mode=='full' and audit is None:
         audit=demo_audit(branch='develop')
     if audit:
         audit['review']=md.intake_stamp(audit,[dict(id='C1',source='S1',role='Редактор',platforms=['pc'],
                                                   expected=expected)])
-    log=j.start(mode,task=901,sources=[SOURCE,*INPUTS] if audit else [SOURCE],audit=audit)
+    if supervised:
+        import supervisor
+        f=dict(mode=mode,task='901',title='Календарь',release='800',frontend='web-42',backend='api-12',
+               branch='develop',audit=audit,plan=[dict(id='C1',source='S1',role='Редактор',platforms=['pc'],expected=expected)])
+        data=dict(facts=f)
+        def approve(payload,phase,**fields):
+            stamp=supervisor._transition(payload,phase)['stamp']
+            ans=dict(stamp=stamp,independent=True,**fields)
+            payload['supervision']=supervisor._transition(dict(payload,answer=ans),phase,sources={'T':'test'},readings={})['supervision']
+        approve(data,'blind',risks=[dict(id='R1',scenario='Проверить сохранение времени.',basis='S1')])
+        approve(data,'plan',links=dict(R1=['C1']),findings=[])
+    log=j.start(mode,task=901,sources=[SOURCE,*INPUTS] if audit else [SOURCE],audit=audit,
+                supervision=data['supervision'] if supervised else None)
     if not audit:
         j.record(log,'scope','Только ПК.',origin='user')
     j.record(log,'plan','Время сохранено.',source='S1',effect='time',**unit)
@@ -96,6 +108,10 @@ def example(mode='full',*,unit=UNIT,audit=None,expected='Время сохран
                           expected='Формы нет.',actual='Открылась форма.',systems=[PC])],
                      selectedBugs=['B1'],retests=[dict(bug='B1',status='Исправлен',platform='pc',
                         system=PC,build='42',note='Форма не открылась.',conditionMet=True,expectedMet=True)])
+    if supervised:
+        data.update(facts=facts,journal=log,requestKey=secrets.token_hex(16))
+        approve(data,'result',findings=[])
+        return data
     return dict(facts=facts,journal=log,requestKey=secrets.token_hex(16))
 
 
@@ -1315,10 +1331,162 @@ def analog_control():
     print('OK: discovered sibling, separate controls, persisted value, fail links, journal order and unresolved risks')
 
 
+def display_fixture(samples=None,*,broken=False,with_input=False):
+    """Four values, one unit, two independent readings and the saved state."""
+    values=['1','2','3','5']
+    ids=['Y'+n for n in values]
+    audit=demo_audit(case=ids[0])
+    material=dict(kind='docs',text='Повтор раз в N лет. Под датой подсказка. Строка в форме показывает частоту.',
+                  views={'1':"""<div>{{ t('annualHint', {date: dateText}) }}</div>
+                              "withInterval":"Раз в {count} лет", "annualHint":"Каждый год {date}" """})
+    audit['inventory'].update(diagnostics.source_scan({'S1':material}))
+    audit['links'].update({'S1.1':ids,'S1.2':ids,'S1.3':ids})
+    audit['displays']=[dict(refs=['S1.1'],target='repeat.period',variant='year',values=values,
+                           outputs=['hint','summary'],basis='Сравнить два формата одного периода.')]
+    plan=[]
+    cells=[]
+    for n,word in zip(values,['каждый год','раз в 2 года','раз в 3 года','раз в 5 лет']):
+        display=dict(target='repeat.period',variant='year',value=n)
+        hint='Повторяется '+word+' 15 апреля'
+        summary=word.capitalize()+', 15 апреля'
+        plan.append(dict(id='Y'+n,role='Редактор',precondition='Дата 15 апреля.',source='S1',platforms=['pc'],
+                         expected='Сохранено правило '+word+'.',display=display,
+                         effects=[dict(id='hint',phase='transition',expected=hint),
+                                  dict(id='summary',phase='final',expected=summary)]))
+        actual=dict(display=deepcopy(display),hint=hint,summary=summary)
+        if broken:
+            actual['hint']='Повторяется каждый год 15 апреля'
+        if samples is not None:
+            actual=samples[len(cells)]
+        cells.append(dict(actual,status='fail' if broken and n!='1' else 'pass',method='ui',
+                          detail='После открытия выбран период '+word+'.'))
+    if with_input:
+        plan[1]['input']=dict(target='repeat.period',via='arrows',flow='local',want='2')
+        cells[1]['probe']=dict(target='repeat.period',via='arrows',
+                              stages=dict(before='1',input='2',blur='2',close='2',read='2',reload='2'))
+    audit['review']=md.intake_stamp(audit,plan)
+    log=j.start('full',task=901,sources=[SOURCE,*INPUTS],plan=plan,audit=audit)
+    facts=dict(task='901',mode='full',release='800',frontend='demo',backend='demo API',audit=audit,
+               plan=plan,checks=[],handoff=False)
+    if broken:
+        facts['issues']=[dict(id='B1',title='Подпись не учитывает интервал',criterion='Y2',
+            relatedChecks={'Y3':['pc'],'Y5':['pc']},systems=[PC],steps=['Изменить число лет.'],
+            expected='Подпись учитывает число лет.',actual='Показан ежегодный повтор.')]
+        facts['analogs']={'B1':dict(source='S1',component='Период',handler='Отрисовка',
+            save='Сохранено правильное значение.',only='В упражнении одна условная подпись.')}
+    for spec,cell in zip(plan,cells):
+        ref=dict(case=spec['id'],platform='pc')
+        steps=['Изменить период.','Открыть повторно.']
+        j.record(log,'setup','Форма открыта.',system=PC,**ref)
+        for effect,action in zip(spec['effects'],steps):
+            anchor=None
+            if 'probe' in cell and action==steps[0]:
+                anchor={k:cell['probe'][k] for k in ('target','via')}
+            j.record(log,'action',action,probe=anchor,**ref)
+            name=effect['id']
+            j.record(log,'observe',cell[name],effect=name,phase=effect['phase'],display=cell['display'],
+                     status='pass' if cell[name]==effect['expected'] else 'fail',**ref)
+        j.record(log,'observe',cell['detail'],effect='main',status='pass',probe=cell.get('probe'),**ref)
+        facts['checks'].append(dict(id=spec['id'],name='Период '+spec['id'],role=spec['role'],actions=steps,
+                                  precondition=spec['precondition'],expected=spec['expected'],cells=dict(pc=cell)))
+    j.record(log,'cleanup','Данные упражнения удалены.')
+    return dict(facts=facts,journal=log)
+
+
+def display_control():
+    good=display_fixture()
+    f=good['facts']
+    signals=f['audit']['inventory']['S1']['displays']['1']
+    assert signals==dict(outputs=['hint','summary'],units=['year'],flags=['constantOrDateOnly','differentFormats'])
+    assert md.plan_audit(f)['ready'] and md.coverage(f)['verdict']=='ok' and prepare(good)['complete']
+    assert 'repeat.period' not in qa.inline(md.publication(good))
+    for attack in ('no-review','no-control','default-only','split','missing','other-client','same-text',
+                   'wrong-unit','other-value','wrong-input','other-role','other-state','orphan','no-summary'):
+        case=deepcopy(f)
+        audit=case['audit']
+        plan=case['plan']
+        if attack=='no-review': del audit['displays']
+        if attack=='no-control': del plan[0]
+        if attack=='default-only': del plan[1:]
+        if attack=='split': del plan[1]['effects'][0]
+        if attack=='missing': del plan[2]['display']
+        if attack=='other-client': plan[1]['platforms']=['mobile']
+        if attack=='same-text': plan[1]['effects'][0]['expected']=plan[0]['effects'][0]['expected']
+        if attack=='wrong-unit':
+            for spec in plan: spec['display']['variant']='week'
+            audit['displays'][0]['variant']='week'
+        if attack=='other-value': plan[1]['display']['value']='3'
+        if attack=='wrong-input': plan[1]['input']=dict(target='other',via='typing',flow='local',want='2')
+        if attack=='other-role': plan[1]['role']='Владелец'
+        if attack=='other-state': plan[1]['precondition']='Дата 20 июня.'
+        if attack=='orphan': audit['links']['S1.1']=['Y1']
+        if attack=='no-summary': audit['displays'][0]['outputs']=['hint']
+        assert md.plan_audit(case)['displayGaps'],attack
+    for attack in ('hidden','date-only','wrong-count','missing','different-mode','component','late','edited','borrowed'):
+        case=deepcopy(good)
+        facts=case['facts']
+        cell=facts['checks'][1]['cells']['pc']
+        events=case['journal']['events']
+        event=next(e for e in events if e.get('case')=='Y2' and e.get('effect')=='hint' and e['kind']=='observe')
+        if attack=='hidden': cell['hint']='Повторяется каждый год 15 апреля'
+        if attack=='date-only': cell['hint']='15 апреля'
+        if attack=='wrong-count': cell['summary']='Раз в 5 лет, 15 апреля'
+        if attack=='missing': del cell['hint']
+        if attack=='different-mode': cell['display']['variant']='week'
+        if attack=='component': cell['method']='component'
+        if attack=='late':
+            events.remove(event)
+            events.append(dict(event,at=j.now()))
+        if attack=='edited': event['text']='Другая подпись.'
+        if attack=='borrowed': event['evidence']=next(e['evidence'] for e in events if e.get('case')=='Y3'
+                                                      and e.get('effect')=='hint' and e['kind']=='observe')
+        if attack in ('late','edited','borrowed'):
+            reject(prepare,case)
+        else:
+            review=md.coverage(facts)
+            assert review['verdict']=='other' and review['displayGaps'],attack
+            if attack in ('hidden','date-only','wrong-count'):
+                reject(md.publication,case)
+    broken=display_fixture(broken=True)
+    assert md.coverage(broken['facts'])['verdict']=='fix'
+    assert md.failure_summary(md.publication(broken))=={k+'/pc':['B1'] for k in ('Y2','Y3','Y5')}
+    assert prepare(broken)['complete']
+    del broken['facts']['issues'][0]['relatedChecks']
+    reject(md.publication,broken)
+    # A locally correct input and a wrong dependent caption have separate verdicts.
+    assert prepare(display_fixture(broken=True,with_input=True))['complete']
+    # Source values and a constant label need explicit dispositions, including outside Vue.
+    separate=deepcopy(f)
+    scan=diagnostics.source_scan(dict(T=dict(kind='task',text='Интервалы 2, 3 и 5. Подсказка меняется.')))
+    assert scan['T']['displays']['1']['values']==['2','3','5']
+    a=separate['audit']
+    a['inventory'].update(scan)
+    a['links']['T.2']='Y1'
+    assert not md.plan_audit(separate)['ready']
+    a['displays'].append(dict(refs=['T.1'],open='Связь не установлена.'))
+    assert not md.plan_audit(separate)['ready']
+    a['displays'].pop()
+    a['links']['T.1']=a['links']['S1.1']
+    a['displays'][0]['refs'].append('T.1')
+    assert md.plan_audit(separate)['ready']
+    a['displays'][0]['values']=['1','2']
+    separate['plan']=separate['plan'][:2]
+    assert any('пропущено 5' in gap for gap in md.plan_audit(separate)['displayGaps'])
+    fixed=example()['facts']
+    a=fixed['audit']
+    a['inventory'].update(diagnostics.source_scan(dict(S1=dict(kind='docs',text='Подсказка про срок фиксирована.'))))
+    a['displays']=[dict(refs=['S1.1'],exclude='Справка о сроке не зависит от выбора.',authority='requirement')]
+    assert md.plan_audit(fixed)['ready']
+    del a['displays'][0]['authority']
+    reject(md.plan_audit,fixed)
+    assert not md.plan_audit(dict(mode='bug'))['gaps']
+    print('OK: dependent captions, unit and value combinations, timing, independent readings and a single linked issue')
+
+
 def integration(server,folder):
     root=Path(folder)
     client=hub.Client(server.url)
-    data=example()
+    data=example(supervised=True)
     current=data['journal']['run']
     command=[sys.executable,'-B',str(ROOT/'qa.py'),'preflight']
     result=subprocess.run(command,input=hub.packed(data),capture_output=True,check=True,cwd=root)
@@ -1337,6 +1505,8 @@ def integration(server,folder):
     assert out['saved'] and out['opened'] and out['journal']['saved'] and server.calls.count(('POST',BASE))==1
     assert server.calls[-1]==('GET',BASE+'/'+current)
     assert server.submitted==md.publication(data) and 'journal' not in server.submitted
+    assert 'supervision' not in server.submitted and server.logs[current]['complete']
+    assert cli('investigate',RID,current,'--scope')['supervisor']['rounds']==3
     assert cli('list',RID)['runs'][0]['run']==current
     assert not list(root.iterdir())
     assert cli('investigate',RID,current,'--case','C1','--platform','pc')['checks'][0]['decision']=='pass'
@@ -1365,15 +1535,15 @@ def integration(server,folder):
     server.override={}
     for status in (401,403,404,409,413,415,422):
         server.error=status
-        result=hub.send(client,example(),{},None)
+        result=hub.send(client,example(supervised=True),{},None)
         assert result['saved'] and result['journal']['saved'] is False and result['journal']['status']==status
     server.error=None
     server.lose=server.hide=True
-    uncertain=hub.send(client,example(),{},None)
+    uncertain=hub.send(client,example(supervised=True),{},None)
     assert uncertain['saved'] and uncertain['journal']['saved'] is None
     server.hide=server.lose=False
     count=len(server.calls)
-    assert 'journal' not in hub.send(client,dict(data,journal=False),{},None)
+    assert 'journal' not in hub.send(client,dict(data,journal=False,supervision=dict(unavailable='Нет исполнителя.')),{},None)
     assert len(server.calls)==count+3
     trace=prepare(data)
     for saved in (False,None):
@@ -1386,6 +1556,9 @@ def integration(server,folder):
     reject(client.request,'POST',BASE,b'{}',key='bad')
     reject(api.address,RID,current,case='C1&private=1')
     nearby=adjacent_control()
+    import supervisor
+    review=dict(stamp=supervisor._transition(nearby,'result')['stamp'],independent=True,findings=[])
+    nearby['supervision']=supervisor._transition(dict(nearby,answer=review),'result',sources={'T':'test'},readings={})['supervision']
     result=subprocess.run(command,input=hub.packed(nearby),capture_output=True,check=True,cwd=root)
     assert json.loads(result.stdout)['journalPreview']['complete']
     result=hub.send(client,nearby,{},['pc'])
@@ -1412,6 +1585,7 @@ def integration(server,folder):
 
 
 if __name__=='__main__':
+    display_control()
     analog_control()
     intake_control()
     audit_control()

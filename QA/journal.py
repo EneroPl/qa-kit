@@ -212,7 +212,7 @@ def input_stamp(kind,case,p,probe,attempt=None):
 
 def plan_stamp(spec,p):
     """Freeze each added scenario at its own boundary, independently of baseline review."""
-    selected={k:spec[k] for k in ('id','source','expected','role','precondition','risk','basis','input','effects','actions')
+    selected={k:spec[k] for k in ('id','source','expected','role','precondition','risk','basis','input','display','effects','actions')
               if spec.get(k)}
     return 'spec-'+risk_id(p,selected)
 
@@ -249,9 +249,15 @@ def verify_inputs(facts,groups):
             return e['origin']!='summary' and 'at' in e and e.get('evidence')==expected.get(e['kind'])
         final=[i for i,e in enumerate(events) if e['kind']=='observe' and e.get('attempt',1)==attempt
                and e.get('effect')=='main' and e.get('phase','final')=='final']
+        # A failed caption and a successful write can coexist in one failed scenario.
+        main_status=cell['status']
+        if (spec.get('display') and main_status=='fail' and final and events[final[-1]]['status']=='pass'
+                and any(e['kind']=='observe' and e.get('attempt',1)==attempt and e['status']=='fail'
+                        and e['effect']!='main' for e in events)):
+            main_status='pass'
         need(plans and actions and final and plans[-1]<actions[0]<=actions[-1]<final[-1]
              and all(match(events[i]) for i in (plans[-1],actions[0],final[-1]))
-             and events[final[-1]]['status']==cell['status'] and events[final[-1]]['text']==cell.get('detail'),
+             and events[final[-1]]['status']==main_status and events[final[-1]]['text']==cell.get('detail'),
              label+'сверьте исходную цель, действие и чтение этой попытки с матрицей.')
         steps=checks[case].get('actions',[])
         steps=[steps] if isinstance(steps,str) else steps
@@ -259,6 +265,51 @@ def verify_inputs(facts,groups):
              label+'шаги расходятся с действиями текущей попытки.')
         if config['flow']!='effect' and cell['status']=='pass':
             need(len(actions)>=2,label+'снимите наблюдение после повторного открытия.')
+
+
+def display_stamp(choice,fields):
+    return risk_id('display',choice,fields.get('case'),fields.get('platform'),fields.get('effect'),
+                   fields.get('phase','final'),fields.get('attempt',1),fields.get('systemIndex'))
+
+
+def verify_displays(facts,groups):
+    # A correct saved value cannot stand in for a caption observed before the form closed.
+    rules=md.rows(facts.get('audit') or {},'displays')
+    if not rules:
+        return
+    checks={c['id']:c for c in md.rows(facts,'checks')}
+    for spec in md.rows(facts,'plan'):
+        choice=spec.get('display')
+        if not choice:
+            continue
+        case=spec['id']
+        outputs={name for r in rules if r.get('target')==choice['target'] and r.get('variant')==choice['variant']
+                 for name in r['outputs']}
+        for (key,p,bug,index),events in groups.items():
+            if case!=key or bug:
+                continue
+            cell=checks.get(case,{}).get('cells',{}).get(p,{})
+            if not isinstance(cell,dict) or cell.get('status') not in ('pass','fail'):
+                continue
+            attempt=max((e.get('attempt',1) for e in events if e['kind']=='action'),default=0)
+            for effect in md.rows(spec,'effects'):
+                name=effect['id']
+                if name not in outputs or p not in effect.get('platforms',[p]):
+                    continue
+                if cell['status']=='fail' and not md.display_text(cell.get(name)):
+                    continue
+                phase=effect['phase']
+                begin,end=observation_window(events,attempt,phase)
+                observed=[e for e in events[begin+1:end] if e['kind']=='observe' and e['effect']==name
+                          and e.get('phase','final')==phase and e.get('attempt',1)==attempt]
+                label=case+'/'+p+'/'+name+' — сверьте результат с моментом наблюдения и выбранными параметрами.'
+                need(begin>=0 and observed and cell.get('display')==choice,label)
+                event=observed[-1]
+                actual=md.display_text(cell.get(name))
+                need(actual and event['origin']!='summary' and 'at' in event
+                     and event.get('evidence')==display_stamp(choice,event)
+                     and md.display_text(event['text'])==actual
+                     and (event['status']=='pass')==(actual==md.display_text(effect['expected'])),label)
 
 
 def audit_events(log,facts,groups):
@@ -271,6 +322,7 @@ def audit_events(log,facts,groups):
     result['records'].extend(inputs['records'])
     result['gaps'].extend(inputs['gaps'])
     verify_inputs(facts,groups)
+    verify_displays(facts,groups)
     latest={}
     for e in log['events']:
         need(e.get('effect') not in ('riskOpen','riskDone','auditGap','riskBasis'),
@@ -335,7 +387,7 @@ def audit_events(log,facts,groups):
         record(log,'gap','Аудит плана — '+result['gaps'][0][:550],effect='auditGap',origin='kit')
 
 
-def start(mode,*,sources=(),base=None,task=None,plan=(),audit=None):
+def start(mode,*,sources=(),base=None,task=None,plan=(),audit=None,supervision=None):
     log=dict(schema=1,run=secrets.token_hex(8),mode=mode,started=now(),events=[],
              skill=(qa.ROOT/'qa-acceptance'/'VERSION').read_text('ascii').strip(),sources=deepcopy(list(sources)))
     if base is not None:
@@ -344,6 +396,9 @@ def start(mode,*,sources=(),base=None,task=None,plan=(),audit=None):
         log['task']=str(task)
     if audit is not None:
         mark_audit(log,audit)
+    if supervision is not None:
+        import supervisor
+        supervisor.mark(log,supervision)
     add_plan(log,plan)
     return validate(log)
 
@@ -363,6 +418,10 @@ def add_plan(log,plan):
         specs=[('main',row)]
         specs.extend((identifier(extra.get('id')),extra) for extra in effects)
         conditions=' · '.join(safe(row[k]) for k in ('role','precondition') if row.get(k))
+        if 'display' in row:
+            display=row['display']
+            need(isinstance(display,dict) and set(display)=={'target','variant','value'},'Проверьте display.')
+            conditions+=' · '+identifier(display['variant'])+' · '+md.audit_text(display['value'])
         for p in scope:
             ref=dict(case=identifier(row.get('id')),platform=p)
             if 'source' in row:
@@ -393,8 +452,12 @@ def add_plan(log,plan):
     log['events'].extend(events)
 
 
-def record(log,kind,text,*,origin='manual',probe=None,**fields):
+def record(log,kind,text,*,origin='manual',probe=None,display=None,**fields):
     """Call at the actual boundary. Imported summaries have no fabricated timestamp."""
+    if display is not None:
+        need(kind=='observe' and isinstance(display,dict) and set(display)=={'target','variant','value'}
+             and 'evidence' not in fields,'Укажите фактические параметры зависимого отображения.')
+        fields['evidence']=display_stamp(display,fields)
     if probe is not None:
         need(kind in ('action','observe') and isinstance(probe,dict) and 'evidence' not in fields,
              'Привяжите наблюдение ввода к действию или итогу.')

@@ -40,13 +40,74 @@ INPUT_CUES={
 }
 
 
+DISPLAY_CUES={
+    'hint':r'подсказк\w*|(?:под датой|под полем)[^.!?\n]{0,45}подпись|\b\w*hint\b|tooltip',
+    'summary':r'строк[аеу] (?:в форме|повтора|итога)|сводк\w*|резюме|\b\w*summary\b',
+    'preview':r'предпросмотр\w*|превью|\b\w*preview\b',
+    'counter':r'сч[её]тчик\w*|\b\w*counter\b',
+    'total':r'итогов\w+ сумм\w*|к оплате|стоимость|\b\w*total\b',
+    'label':r'заголов\w*|\bметк[аиуе]|\b\w*label\b',
+}
+PERIODS={'year':r'год(?:а|у|ов\w*)?|лет|years?', 'month':r'месяц\w*|months?',
+         'week':r'недел\w*|weeks?', 'day':r'д(?:ень|ня|ней)|days?'}
+QUANTITY=r'\b(?:интервал\w*|количеств\w*|срок\w*|периодичност\w*|цен[аеуы]|сумм\w*|числ[оа]|лимит\w*|тариф\w*|кол-во|interval|quantity|count|duration|amount|price)\b'
+
+
+def display_signals(parts,views):
+    """Local review cues. Never return source text, paths or expression contents."""
+    need(isinstance(views,dict) and all(isinstance(k,str) and re.fullmatch(r'[1-9]\d{0,4}',k)
+         and int(k)<=len(parts) and isinstance(v,str) and v.strip() for k,v in views.items()),
+         'Привяжите фрагменты views к номерам пунктов source-scan.')
+    result={}
+    for i,part in enumerate(parts):
+        key=str(i+1)
+        code=re.sub(r'<!--.*?-->|/\*.*?\*/',' ',views.get(key,''),flags=re.S)
+        variable=re.search(r'\bраз\s+в\s+(?:[nнхx]|\{\w+\})\s+',part,re.I)
+        if not (variable or re.search(QUANTITY,re.sub(r'\bINTERVAL=\w+', '',part),re.I) or code):
+            continue
+        # Include adjacent captions from the same requirement, not the entire document.
+        context=' '.join(parts[i:i+3]) if variable else part
+        if not variable and i+1<len(parts) and re.match(
+                r'(?i)(?:под (?:полем|датой)|подсказка|сч[её]тчик|итоговая сумма|предпросмотр|строка в форме)\b',
+                parts[i+1]):
+            context+=' '+parts[i+1]
+        outputs=[name for name,pattern in DISPLAY_CUES.items() if re.search(pattern,context+' '+code,re.I)]
+        if 'hint' not in outputs and re.search(r'\bподпис[ьи]\b',context,re.I):
+            outputs.append('label')
+            outputs=list(dict.fromkeys(outputs))
+        flags=[]
+        if code:
+            calls=re.findall(r"""\b(?:t|translate)\(\s*['"][^'"]+['"]([^)]{0,240})\)""",code)
+            if any(not args.strip() or ('date' in args.lower() and not re.search(QUANTITY,args,re.I))
+                   for args in calls) or re.search(r'(?:кажды[йеую]|every)\s+\w+\s*\{date\}',code,re.I):
+                flags.append('constantOrDateOnly')
+            if (re.search(r'withInterval|plural|\{(?:count|interval|quantity)\}',code,re.I)
+                    and ('constantOrDateOnly' in flags or len(outputs)>1)):
+                flags.append('differentFormats')
+        if not (outputs or flags or variable):
+            continue
+        # In "раз в N лет в день и месяц начала" only years are a frequency.
+        units=[name for name,pattern in PERIODS.items()
+               if (re.match(r'(?:'+pattern+r')\b',part[variable.end():],re.I) if variable
+                   else re.search(r'\b(?:'+pattern+r')\b',part,re.I))]
+        signal=dict(outputs=outputs)
+        if units:
+            signal['units']=units
+        if flags:
+            signal['flags']=flags
+        if match:=re.search(r'\b(?:интервал\w*|значени\w*|количеств\w*)\s*[:—-]?\s*(\d{1,5}(?:(?:,\s*|\s+и\s+)\d{1,5})+)(?!\d|\.\d)',part,re.I):
+            signal['values']=list(dict.fromkeys(re.findall(r'\d+',match[1])))
+        result[key]=signal
+    return result
+
+
 def source_scan(sources):
     """Number all supplied statements, including those without known words. No raw excerpts in output."""
     need(isinstance(sources,dict) and sources,'Передайте материалы по коротким ID.')
     result={}
     for key,src in sources.items():
         need(isinstance(key,str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,39}',key)
-             and isinstance(src,dict) and set(src)=={'kind','text'} and isinstance(src['kind'],str)
+             and isinstance(src,dict) and {'kind','text'}<=set(src)<={'kind','text','views'} and isinstance(src['kind'],str)
              and src['kind'] in SOURCE_KINDS and isinstance(src['text'],str) and src['text'].strip(),
              'Для каждого источника нужны ID, kind и непустой text.')
         # Keep numbered list markers with their text and do not split decimals.
@@ -60,8 +121,13 @@ def source_scan(sources):
             matches=[role for role,pattern in ROLE_PATTERNS.items() if pattern.search(part)]
             if matches:
                 hints[str(index)]=matches
+        views=src.get('views',{})
+        displays=display_signals(parts,views) if src['kind']!='environment' or views else {}
+        material=[parts,sorted(views.items())] if views else parts
         result[key]=dict(kind=src['kind'],count=len(parts),
-                         stamp=hashlib.sha256(inline(parts).encode()).hexdigest()[:16])
+                         stamp=hashlib.sha256(inline(material).encode()).hexdigest()[:16])
+        if displays:
+            result[key]['displays']=displays
         if hints:
             result[key]['hints']=hints
         for index,part in enumerate(parts,1):

@@ -44,6 +44,24 @@ def browser():
         else:
             assert result['gaps'] and ('элемент' if expected=='target' else expected) in result['gaps'][0],result
     print('OK: isolated Chrome form, 8 seeded faults detected, 2 clean controls accepted')
+    import runpy
+    display_fixture=runpy.run_path(str(ROOT/'tests/journal.py'))['display_fixture']
+    batches=json.loads(subprocess.check_output(['node',str(ROOT/'tests/template.cjs'),'--displays'],input=b'{"form":1}'))
+    expected=[None,'hint','hint','summary','total','deadline','counter']
+    assert len(batches)==len(expected)
+    for samples,fault in zip(batches,expected):
+        facts=display_fixture(samples)['facts']
+        audit=facts['audit']
+        audit['displays'][0]['outputs'].extend(['total','deadline','counter'])
+        for spec,total,date in zip(facts['plan'],['75 ₽','150 ₽','225 ₽','375 ₽'],['11 мая','12 мая','13 мая','15 мая']):
+            spec['effects'].extend(dict(id=name,phase='transition',expected=want)
+                for name,want in [('total',total),('deadline',date),('counter',spec['display']['value'])])
+        assert md.plan_audit(facts)['ready']
+        audit['review']=md.intake_stamp(audit,facts['plan'])
+        result=md.coverage(facts)
+        assert {s.split('/')[-1] for s in result['displayConflicts']}==({fault} if fault else set()),result
+        assert result['verdict']==('other' if fault else 'ok'),result
+    print('OK: Chrome detected 6 seeded display errors including totals, deadlines and counts, clean control accepted')
 
 
 def state(folder):
@@ -52,7 +70,7 @@ def state(folder):
 
 with tempfile.TemporaryDirectory() as tmp:
     home=Path(tmp)
-    for name in ('qa.py','hub.py','mdreport.py','journal.py','journal_io.py',
+    for name in ('qa.py','hub.py','mdreport.py','journal.py','journal_io.py','supervisor.py','isolated.py',
                  'diagnostics.py','history.py','qa-acceptance/VERSION'):
         (home/name).parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(ROOT/name,home/name)
@@ -126,6 +144,21 @@ with tempfile.TemporaryDirectory() as tmp:
     assert not json.loads(invoke('plan-audit',raw=json.dumps(run).encode()).stdout)['ready']
     accepted=audited(original)
     assert accepted['ready'] and accepted['review']==run['audit'].pop('review')
+    # A complete matrix for the default value used to be sufficient.
+    source=dict(kind='docs',text='Повтор раз в N лет в день и месяц начала. Под датой подпись. Строка в форме меняется.',
+                views={'1':"""{{ t('captionHint',{date: maskedDate}) }} withInterval {count}"""})
+    risk=dict(original,S1=source)
+    scan=invoke('source-scan',raw=json.dumps(risk).encode())
+    assert scan.returncode==0 and b'maskedDate' not in scan.stdout+scan.stderr
+    run['audit']['inventory']=json.loads(scan.stdout)
+    signal=run['audit']['inventory']['S1']['displays']['1']
+    assert signal==dict(outputs=['hint','summary'],units=['year'],flags=['constantOrDateOnly','differentFormats'])
+    run['audit']['links'].update({'S1.2':'C1','S1.3':'C1'})
+    blocked=audited(risk)
+    assert not blocked['ready'] and 'review' not in blocked and blocked['displayGaps']
+    assert any('source-scan' in gap for gap in audited(dict(risk,S1=dict(source,views={'1':'updated'})))['gaps'])
+    for key in ['S1.2','S1.3']:
+        del run['audit']['links'][key]
     methods=dict(original,T=dict(kind='task',text='Поле меняется с клавиатуры и стрелками.'))
     run['audit']['inventory']=json.loads(invoke('source-scan',raw=json.dumps(methods).encode()).stdout)
     blocked=audited(methods)
@@ -258,7 +291,8 @@ with tempfile.TemporaryDirectory() as tmp:
                  dict(example,mode='regression'),dict(example,handoff=False),dict(example,checks=[])):
         assert task_file(skip)=={'needed':False}
     example['iosHandoff']={'host':'unknown'}
-    preview=json.loads(invoke('preflight',raw=json.dumps(example).encode()).stdout)
+    assert invoke('preflight',raw=json.dumps(example).encode()).returncode
+    preview=json.loads(invoke('preflight',raw=json.dumps(dict(example,supervision=dict(unavailable='Изолированный тест интерфейса.'))).encode()).stdout)
     assert preview['failureLinks']=={'C-01/pc':['B-01'],'C-01/a17':['B-01']}
     assert preview['iosHandoffPreview']['count']==1
     assert preview['handoffPreview']==dict(cases=1,bugs=1,gaps=1)

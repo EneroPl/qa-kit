@@ -156,11 +156,15 @@ def main(args=None):
     if args[:1]==['journal']:
         import journal_io
         return journal_io.main(args[1:])
+    if args[:1]==['supervisor']:
+        import supervisor
+        return supervisor.main(args[1:])
     parser = argparse.ArgumentParser(description='QA Kit. Команды документов — qa.py bot --help')
     parser.add_argument('--kit-version',action='version',version=(ROOT/'qa-acceptance'/'VERSION').read_text('utf8').strip())
     commands = parser.add_subparsers(dest='command',required=True)
     commands.add_parser('time',help='Хронометраж прогона и параллельных этапов')
     commands.add_parser('journal',help='Журнал прогона и разбор пропусков')
+    commands.add_parser('supervisor',help='Независимая сверка плана и результата, статистика')
     ready=commands.add_parser('android-ready',help='Дождаться загрузки выбранного эмулятора и сверить ОС и API')
     ready.add_argument('--emulator',required=True)
     ready.add_argument('--platform',choices=ANDROID_VERSIONS,default='a17')
@@ -183,7 +187,7 @@ def main(args=None):
     doctor.add_argument('--expected-sha')
     doctor.add_argument('--expected-backend-branch')
     doctor.add_argument('--expected-backend-sha')
-    commands.add_parser('source-scan',help='Разметить исходные материалы из stdin и отметить возможные роли')
+    commands.add_parser('source-scan',help='Разметить материалы из stdin, роли, ввод и зависимые элементы')
     commands.add_parser('analog-scan',help='Найти связанные поля в переданных через stdin компонентах Vue')
     coverage=commands.add_parser('coverage',help='Сверить план с фактами из stdin без отчёта')
     coverage.add_argument('--platforms',default='auto')
@@ -251,20 +255,27 @@ def main(args=None):
                 result.update(deliver_handoffs(prepare_handoffs(facts,report,ios=False),report.get('task')))
         elif a.command=='preflight':
             import journal
+            import supervisor
             review={}
             report,trace=local_report(data,scope,review_out=review)
+            oversight=supervisor.enforce(data,report,trace,review)
             result=dict(decision=report['recap']['decision'],checks=len(report['checks']),
                         issues=len(report['issues']),observations=len(report['retests']),
                         failureLinks=mdreport.failure_summary(report))
+            if oversight is not None:
+                result['supervisor']=oversight
             if trace:
                 result['journalPreview']=journal.summary(trace)
             result.update(handoff_previews(prepare_handoffs(facts,report)))
             if facts.get('plan'):
                 result['coverage']=review
             else:
-                result.update({k:review[k] for k in ('analogGaps','inputGaps','selfReview')})
+                result.update({k:review[k] for k in ('analogGaps','inputGaps','displayGaps','selfReview')})
         else:
             result=mdreport.coverage(facts,scope)
+            if 'supervision' in data:
+                import supervisor
+                result['supervisor']=supervisor.enforce(data,None,None,result)
         print(inline(result))
     elif a.command=='summary':
         print(inline(diagnostics.summary(a.file,exit_code=a.exit_code,expected=a.expected_tests)))

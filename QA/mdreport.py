@@ -286,7 +286,7 @@ def failure_summary(report):
 # Keep the independent inventory outside checks. A matrix can be complete for a bad plan.
 RISK_GROUPS={'roles':'роли','flows':'связанные сценарии','context':'контекст операции','recovery':'восстановление'}
 BOUNDARY={'context':'binding','recovery':'rollback'}
-INTAKE={'roleSources','inventory','links','access','aliases','separate'}
+INTAKE={'roleSources','inventory','links','access','aliases','separate','displays'}
 
 
 def audit_text(value):
@@ -364,7 +364,7 @@ def source_audit(audit,plan,actors,assess,issues):
         count=src.get('count')
         hints=src.get('hints',{})
         methods=src.get('methods',{})
-        need(set(src)<={'kind','count','hints','stamp','methods'} and type(count) is int and 0<count<=10000
+        need(set(src)<={'kind','count','hints','stamp','methods','displays'} and type(count) is int and 0<count<=10000
              and isinstance(methods,dict) and all(isinstance(v,list) and all(m in diag.INPUT_CUES for m in v)
                                                    for v in methods.values())
              and isinstance(src.get('stamp'),str) and re.fullmatch('[a-f0-9]{16}',src['stamp'])
@@ -484,13 +484,149 @@ def source_audit(audit,plan,actors,assess,issues):
                     assess('source',role,exception)
 
 
+def display_text(text):
+    """Only typography-neutral whitespace changes are safe without an explicit semantic observation."""
+    return ' '.join(text.split()) if isinstance(text,str) else ''
+
+
+def display_result(spec,cell,platform,outputs,expected,issues,conflicts):
+    key=spec['id']+'/'+platform
+    final=cell is not None
+    if final:
+        if not isinstance(cell,dict) or cell.get('display')!=spec['display'] or cell.get('status') not in ('pass','fail'):
+            issues.append(key+' — не подтверждены параметр, режим и значение в клиенте')
+            cell={}
+        elif not cell.get('method') or not direct(platform,cell) or platform=='backend':
+            # A component reproduction can identify a discrepancy but never satisfy acceptance.
+            issues.append(key+' — нет прямой проверки отображения в клиенте')
+    effects=rows(spec,'effects')
+    for name in outputs:
+        found=[e for e in effects if e.get('id')==name and isinstance(e.get('platforms',[]),list)
+               and platform in e.get('platforms',[platform])]
+        if len(found)!=1 or found[0].get('phase') not in ('transition','final') or not has_text(found[0].get('expected')):
+            issues.append(key+' — нужен отдельный признак '+name)
+            continue
+        want=display_text(audit_text(found[0]['expected']))
+        if expected.setdefault(name,want)!=want:
+            issues.append(key+' — противоречивые ожидания '+name)
+        if final and not display_text(cell.get(name)):
+            issues.append(key+' — нет наблюдения '+name)
+        elif final and cell.get('status')=='pass' and display_text(cell[name])!=want:
+            issues.append(key+' — pass расходится с '+name)
+            conflicts.append(key+'/'+name)
+
+
+def display_audit(audit,plan,current,selected,issues,records,final,conflicts):
+    """Match independent source signals to joint observations, not a union of unrelated passes."""
+    import diagnostics as diag
+    links=audit.get('links',{})
+    pending={}
+    for source,src in audit.get('inventory',{}).items():
+        signals=src.get('displays',{})
+        need(isinstance(signals,dict),'Сверьте сигналы отображения.')
+        for index,signal in signals.items():
+            need(isinstance(index,str) and re.fullmatch(r'[1-9]\d{0,4}',index) and int(index)<=src.get('count',0)
+                 and isinstance(signal,dict) and 'outputs' in signal and set(signal)<={'outputs','units','values','flags'}
+                 and all(isinstance(s,list) and all(isinstance(v,str) for v in s) for s in signal.values())
+                 and set(signal['outputs'])<=set(diag.DISPLAY_CUES) and set(signal.get('units',[]))<=set(diag.PERIODS),
+                 'Повторите source-scan для зависимых элементов.')
+            ref=source+'.'+index
+            if not isinstance(links.get(ref),dict):
+                pending[ref]=signal
+    covered=set()
+    matched=set()
+    def names(values):
+        return (isinstance(values,list) and values and all(isinstance(x,str) and re.fullmatch(KEY,x)
+                for x in values) and len(set(values))==len(values))
+    for rule in rows(audit,'displays'):
+        refs=rule.get('refs')
+        need(names(refs) and set(refs)<=links.keys(),'Привяжите отображения к пунктам audit.links.')
+        source=audit_text(', '.join(refs))
+        if 'exclude' in rule or 'open' in rule:
+            excluded='exclude' in rule
+            need((set(rule)=={'refs','exclude','authority'} and rule['authority'] in ('user','requirement','evidence'))
+                 or set(rule)=={'refs','open'},'Обоснуйте исключение зависимого элемента.')
+            reason=audit_text(rule.get('exclude',rule.get('open')))
+            if not excluded:
+                issues.append(source+' — '+reason)
+            records.append(dict(group='display',source=source,name=rule.get('authority','Уточнение'),
+                                state='excluded' if excluded else 'open',basis=reason))
+            covered.update((ref,None) for ref in refs)
+            continue
+        need(set(rule)=={'refs','target','variant','values','outputs','basis'},
+             'Для зависимых элементов нужны refs, target, variant, values, outputs, basis.')
+        target=audit_text(rule['target'])
+        variant=audit_text(rule['variant'])
+        values=rule['values']
+        outputs=rule['outputs']
+        need(re.fullmatch(KEY,target) and re.fullmatch(KEY,variant) and names(outputs)
+             and not set(outputs)&{'main','status','display','method','detail','probe','binding','rollback'}
+             and isinstance(values,list) and 2<=len(values)<=50
+             and all(audit_text(x)==x for x in values) and len(set(values))==len(values),
+             'Укажите разные значения для контроля и изменения, уникальные ID отображений.')
+        label=target+'/'+variant
+        start=len(issues)
+        for ref in refs:
+            signal=pending.get(ref,{})
+            covered.add((ref,variant))
+            for field,choices in [('outputs',outputs),('values',values)]:
+                for item in sorted(set(signal.get(field,[]))-set(choices)):
+                    issues.append(ref+' — в '+label+' пропущено '+item)
+        # Each combination must exist for the same actor and client, with all dependent outputs.
+        groups={}
+        for case,spec in plan.items():
+            choice=spec.get('display')
+            if not isinstance(choice,dict) or (choice.get('target'),choice.get('variant'))!=(target,variant):
+                continue
+            if not all(isinstance(links[r],(str,list)) and case in ([links[r]] if isinstance(links[r],str) else links[r]) for r in refs):
+                continue
+            value=choice.get('value')
+            need(set(choice)=={'target','variant','value'} and isinstance(value,str),'Проверьте display '+case)
+            if value not in values:
+                continue
+            matched.add(case)
+            cfg=spec.get('input')
+            if cfg is not None and (not isinstance(cfg,dict) or cfg.get('target')!=target or cfg.get('want')!=value):
+                issues.append(case+' — display расходится с планом ввода')
+            if not has_text(spec.get('precondition')):
+                issues.append(case+' — укажите исходное состояние отображения')
+            for p in spec.get('platforms',selected):
+                if p in spec.get('na',{}):
+                    continue
+                group=(audit_text(spec.get('role')),p,display_text(spec.get('precondition')))
+                expected=groups.setdefault(group,{}).setdefault(value,{})
+                cell=(current.get(case,{}).get('cells',{}).get(p) or {}) if final else None
+                display_result(spec,cell,p,outputs,expected,issues,conflicts)
+        if not groups:
+            issues.append(source+' — нет совместной проверки '+label)
+        for (role,p,_),group in groups.items():
+            missing=[v for v in values if v not in group]
+            if missing:
+                issues.append(label+'/'+p+' — нет сочетания для '+str(role)+' и '+', '.join(missing))
+            for name in outputs:
+                texts=[v[name] for v in group.values() if name in v]
+                if len(texts)!=len(set(texts)):
+                    issues.append(label+'/'+p+' — одинаковое ожидание '+name+' для разных значений')
+        records.append(dict(group='display',source=source,name=label,basis=audit_text(rule['basis']),
+                            state='open' if len(issues)>start else 'checked' if final else 'planned'))
+    for ref,signal in pending.items():
+        if (ref,None) in covered:
+            continue
+        for unit in signal.get('units') or ['']:
+            if not any(r==ref and (not unit or variant==unit) for r,variant in covered):
+                issues.append(ref+' — сверьте зависимые элементы '+unit+' '+', '.join(signal['outputs']))
+    for case,spec in plan.items():
+        if 'display' in spec and case not in matched:
+            issues.append(case+' — отображение вне сверенных сочетаний')
+
+
 def intake_stamp(audit,plan):
     """Bind the reviewed source mapping and baseline. Later discoveries may be appended."""
     import hashlib
     import json
     data={k:v for k,v in audit.items() if k in INTAKE or k in RISK_GROUPS}
     data['plan']=[{k:row[k] for k in ('id','source','role','precondition','expected','effects','platforms',
-                                        'risk','input','na','basis','actions') if row.get(k)} for row in plan]
+                                        'risk','input','display','na','basis','actions') if row.get(k)} for row in plan]
     digest=hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
     return str(len(plan))+'-'+digest[:24]
 
@@ -510,6 +646,8 @@ def plan_audit(facts,platforms=None,*,final=False):
     audit=facts.get('audit')
     issues=[]
     records=[]
+    displays=[]
+    conflicts=[]
     if audit is None:
         return dict(ready=not full,gaps=['нет аудита плана'] if full else [],records=[])
     need(isinstance(audit,dict) and set(audit)<=set(RISK_GROUPS)|INTAKE|{'review','history','prior','suites','noTests'},
@@ -630,6 +768,8 @@ def plan_audit(facts,platforms=None,*,final=False):
                 assess(group,name,item)
         roles=set(audit.get('roles',{}))
         source_audit(audit,plan,actors,assess,issues)
+        display_audit(audit,plan,current,selected,displays,records,final,conflicts)
+        issues.extend(displays)
         if final and not reviewed(audit,rows(facts,'plan')):
             issues.append('нет актуальной сверки материалов и исходного плана через plan-audit')
         issues.extend('нет решения по роли из источника — '+role for role in sorted(actors-roles))
@@ -671,7 +811,7 @@ def plan_audit(facts,platforms=None,*,final=False):
             assess('test',item.get('name'),item)
             records[-1]['run']=key
     gaps=list(dict.fromkeys(issues))
-    return dict(ready=not gaps,gaps=gaps,records=records)
+    return dict(ready=not gaps,gaps=gaps,records=records,displayGaps=displays,displayConflicts=conflicts)
 
 
 INPUT_FLOWS={
@@ -1104,6 +1244,7 @@ def evaluate(facts,platforms,checks,*,retained=(),sources=()):
     gaps.extend(audit['gaps'])
     verdict='fix' if counts['failed'] else 'other' if gaps else 'ok'
     return dict(verdict=verdict,**counts,gaps=gaps,auditGaps=audit['gaps'],selfReview=review,
+                displayGaps=audit.get('displayGaps',[]),displayConflicts=audit.get('displayConflicts',[]),
                 analogGaps=analog['gaps'],inputGaps=inputs['gaps']),issues,entries
 
 
@@ -1406,7 +1547,7 @@ def decision(facts,review,checks):
     mode=facts.get('mode','full' if 'plan' in facts or 'verdict' in facts else 'quick')
     labels={'quick':'Быстрая проверка','bug':'Проверка бага','regression':'Регресс'}
     # Keep binding names, paths through the implementation and technical notes out of the public report.
-    analog=set(review['analogGaps']+review['inputGaps'])
+    analog=set(review['analogGaps']+review['inputGaps']+review.get('displayGaps',[]))
     def public(gaps):
         visible=[gap for gap in gaps if gap not in analog]
         if analog:
@@ -1974,10 +2115,12 @@ def report(payload,platforms=None,*,retained=(),sources=(),review_out=None):
         checks.append(dict(check,id=c['id'],cells=c['cells'].copy()))
     scoped=facts if 'mode' in facts or 'plan' in facts or 'verdict' in facts else dict(facts,mode='quick')
     review,issues,result['retests']=evaluate(scoped,platforms,checked,retained=retained,sources=sources)
+    need(not review['displayConflicts'],'Статус pass противоречит отображению. Сверьте ожидание и факт для '+
+         ', '.join(review['displayConflicts'][:5])+'. Подтверждённое нарушение требует fail и карточки.')
     if review_out is not None:
         review_out.update(review)
     passed={c['id']+'/'+p for c in checks for p,cell in c['cells'].items() if cell['status']=='pass'}
-    invalid=[gap for gap in review['inputGaps'] if gap.partition(' — ')[0] in passed]
+    invalid=[gap for gap in review['inputGaps']+review['displayGaps'] if gap.partition(' — ')[0] in passed]
     need(not invalid,'Нельзя публиковать неподтверждённый pass. Сверьте coverage. '+' · '.join(invalid[:3]))
     for raw_row,entry in zip(facts.get('retests',[]),result['retests']):
         if id(raw_row) not in retained and entry['status']=='Исправлен':

@@ -59,6 +59,8 @@ jobs:
         run: python tests/hub.py
       - name: Test journal evidence, review and on-demand export
         run: python tests/journal.py
+      - name: Test independent QA review and seeded omissions
+        run: python tests/supervisor.py
       - name: Test CLI and synthetic reports in Chrome
         if: runner.os != 'macOS'
         env:

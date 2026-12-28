@@ -68,6 +68,8 @@ def main(folder):
     future = '.'.join(map(str, (kit.version(number)[0] + 1, 0, 0)))
     updated = dict(files)
     updated[kit.VERSION] = (future + '\n').encode()
+    fails(kit.unpack,package_kit.pack(updated))
+    updated[kit.SUPERVISOR+'VERSION']=updated[kit.VERSION]
     updated['QA/README.md'] += b'\nUpdate\n'
     second = release(folder/'second', package_kit.pack(updated))
     with patch.object(kit, 'download', side_effect=[first.with_suffix('.zip.sha256').read_bytes(), binary]) as get:
@@ -89,6 +91,8 @@ def main(folder):
             assert (root / name).read_bytes() == data, name
             if name.startswith(kit.SKILL):
                 assert (profile / name[len(kit.SKILL):]).read_bytes() == data
+            if name.startswith(kit.SUPERVISOR):
+                assert (profile.parent/'qa-supervisor'/name[len(kit.SUPERVISOR):]).read_bytes()==data
         assert all((root / name).read_bytes() == b'local' for name in paths)
         assert cli('--kit-version', script=root/'QA/qa.py').strip() == expected[kit.VERSION].decode().strip()
 
@@ -113,7 +117,7 @@ def main(folder):
         kit.manage('rollback', root)
         assert not (root/'QA'/extra).exists()
     verify(files)
-    for path in (root/'QA/README.md', profile/'SKILL.md'):
+    for path in (root/'QA/README.md', profile/'SKILL.md',profile.parent/'qa-supervisor/SKILL.md'):
         orig = path.read_bytes()
         path.write_bytes(b'custom')
         cli('update', '--archive', second, script=runner, bad=True)
@@ -155,6 +159,12 @@ def main(folder):
     cli('--install', script=sync)
     cli('--install', script=sync)
     entry = folder/'another-home/skills/qa-acceptance/SKILL.md'
+    reviewer=entry.parent.parent/'qa-supervisor/SKILL.md'
+    assert reviewer.read_bytes()==updated[kit.SUPERVISOR+'SKILL.md']
+    reviewer.write_bytes(b'local supervisor')
+    cli('--install',script=sync,bad=True)
+    assert reviewer.read_bytes()==b'local supervisor'
+    reviewer.write_bytes(updated[kit.SUPERVISOR+'SKILL.md'])
     entry.write_bytes(b'custom')
     cli('--install', script=sync, bad=True)
     assert entry.read_bytes() == b'custom'

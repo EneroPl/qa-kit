@@ -13,6 +13,8 @@ from zipfile import BadZipFile, ZipFile
 RELEASES = 'https://github.com/EneroPl/qa-kit/releases'
 LIMIT = 16 * 1024 * 1024
 SKILL = 'QA/qa-acceptance/'
+SUPERVISOR = 'QA/qa-supervisor/'
+PROFILES = (SKILL,SUPERVISOR)
 VERSION = SKILL + 'VERSION'
 MANUAL = 'QA-шаблон.md'
 ARCHIVE = 'QA-kit.zip'
@@ -27,8 +29,9 @@ FILES_1_0 = (
 )
 # Keep previous layouts readable when the release allowlist changes.
 FILES_2 = (*FILES_1_0, 'mdreport.py', 'hub.py', 'tests/hub.py')
-FILES = (*FILES_2, 'journal.py', 'journal_io.py', 'templates/journal.html', 'tests/journal.py')
-LAYOUTS = (FILES_1_0, FILES_2, FILES)
+FILES_3 = (*FILES_2, 'journal.py', 'journal_io.py', 'templates/journal.html', 'tests/journal.py')
+FILES = (*FILES_3,'supervisor.py','isolated.py','tests/supervisor.py','qa-supervisor/SKILL.md','qa-supervisor/VERSION')
+LAYOUTS = (FILES_1_0, FILES_2, FILES_3, FILES)
 # Original distribution (66dc92f). Only these files changed during the migration.
 LEGACY = {
     'QA/scripts/package_kit.py': 'd43e38c04a95c65d0494d1c033f6d8c6f2e6568bdaace2fb14999f42199675e3',
@@ -82,7 +85,12 @@ def unpack(data):
         if len(entries) != len(names) or not refs or not supported:
             raise ValueError('Неизвестный состав архива. Проверьте версию установщика.')
         files = {name: archive.read(name) for name in sorted(names)}
-    version(files[VERSION].decode('ascii').strip())
+    number=version(files[VERSION].decode('ascii').strip())
+    if (SUPERVISOR+'VERSION' in files)!=(number>=(3,1,0)):
+        raise ValueError('Состав навыков не соответствует версии комплекта')
+    if number>=(3,1,0) and (files[SUPERVISOR+'VERSION']!=files[VERSION] or
+            not files[SUPERVISOR+'SKILL.md'].startswith(b'---\nname: qa-supervisor\n')):
+        raise ValueError('Несогласованные версии или имя второго навыка')
     links = re.findall(r'\]\((references/[a-z0-9-]+\.md)\)', files[SKILL + 'SKILL.md'].decode('utf8'))
     if refs != {SKILL + name for name in links} or files[MANUAL] != files['QA/' + MANUAL]:
         raise ValueError('Несогласованные разделы навыка или инструкции')
@@ -174,6 +182,33 @@ def cached(cache, checksum):
     return data
 
 
+def profile_changes(home,old,new,*,legacy=False):
+    """Check both skills together. Never remove a file outside the prior managed set."""
+    changes={}
+    for prefix in PROFILES:
+        names=[n for n in sorted(old.keys()|new.keys()) if n.startswith(prefix)]
+        if not names:
+            continue
+        folder=checked(home/'skills'/prefix.split('/')[1])
+        meta=folder/'.qa-installed.json'
+        raw=read(meta)
+        saved=json.loads(raw) if raw is not None else {}
+        if not isinstance(saved,dict):
+            raise ValueError('Проверьте файл состояния навыка Codex')
+        hashes={}
+        for name in names:
+            rel=name[len(prefix):]
+            target=new.get(name)
+            if target is not None:
+                hashes[rel]=digest(target)
+            prior=digest(old[name]) if name in old else saved.get(rel)
+            if prior is None and legacy and (folder/rel).is_file():
+                prior=LEGACY.get(name)
+            changes[folder/rel]=(prior,target)
+        changes[meta]=(digest(raw) if raw is not None else None,json.dumps(hashes,indent=2).encode('ascii') if hashes else None)
+    return changes
+
+
 def manage(command, workspace, archive=None, release=None):
     root = Path(os.path.abspath(workspace))
     cache = checked(root / 'QA/.qa-kit')
@@ -188,7 +223,8 @@ def manage(command, workspace, archive=None, release=None):
     previous = state.get('previous')
     old = unpack(cached(cache, current)) if current else {}
     if command == 'status':
-        for label, path in [('Проект', root / VERSION), ('Профиль Codex', profile / 'VERSION')]:
+        for label, path in [('Проект', root / VERSION), ('Профиль Codex', profile / 'VERSION'),
+                            ('qa-supervisor',home/'skills/qa-supervisor/VERSION')]:
             print(label, (read(path) or b'-').decode('ascii').strip())
         print('Откат', state.get('previous_version') or '—')
         return
@@ -210,13 +246,7 @@ def manage(command, workspace, archive=None, release=None):
             raise ValueError('Для возврата к предыдущей версии используйте rollback')
         if number == before and old != new:
             raise ValueError('Содержимое опубликованной версии изменилось')
-    changes = {}
-    meta = profile / '.qa-installed.json'
-    meta_raw = read(meta)
-    saved = json.loads(meta_raw) if meta_raw else {}
-    if not isinstance(saved, dict):
-        raise ValueError('Проверьте файл состояния навыка Codex')
-    hashes = {}
+    changes = profile_changes(home,old,new)
     for name in sorted(old.keys() | new.keys()):
         target = new.get(name)
         path = root / name
@@ -226,14 +256,6 @@ def manage(command, workspace, archive=None, release=None):
             if name in UNPACKED_1_0 and digest(read(path)) == UNPACKED_1_0[name]:
                 expected = UNPACKED_1_0[name]
         changes[path] = (expected, target)
-        if name.startswith(SKILL):
-            rel = name[len(SKILL):]
-            if target is not None:
-                hashes[rel] = digest(target)
-            prior = digest(old[name]) if name in old else saved.get(rel)
-            changes[profile / rel] = (prior, target)
-    changes[meta] = (digest(meta_raw) if meta_raw is not None else None,
-                     json.dumps(hashes, indent=2).encode('ascii'))
     checksum = digest(data)
     if old != new:
         changes[cache / (checksum + '.zip')] = (None, data)

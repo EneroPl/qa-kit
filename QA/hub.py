@@ -22,6 +22,7 @@ import history
 import journal
 import mdreport as md
 import qa
+import supervisor
 from qa import need
 
 DEFAULT='https://48.102.180.57'
@@ -387,6 +388,7 @@ def send(client,payload,files,platforms,*,approved=True):
         return supplement(client,payload,files,platforms,preview=False)
     report=md.publication(payload,platforms)
     trace=journal.prepare(payload,report)
+    supervisor.enforce(payload,report,trace)
     prepared=qa.prepare_handoffs(payload.get('facts',payload),report)
     import journal_io
     journal_io.check_risks(client,payload.get('facts',payload))
@@ -685,6 +687,7 @@ def supplement(client,payload,files,platforms,*,preview,handoff=False):
             info.update(qa.deliver_handoffs(prepared,report.get('task')))
         return info
     need(not warnings,'Неполные исходные данные. Проверьте missing в bot preview. Публикации не было.')
+    supervisor.enforce(payload,report,trace,coverage)
     if not changed and not removed:
         result=dict(confirmation(client,base['id']),unchanged=True,opened=False,
                     **qa.deliver_handoffs(prepared,report.get('task')))

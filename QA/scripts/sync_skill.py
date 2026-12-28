@@ -1,10 +1,10 @@
 """Bundle the readable handbook and update only managed Codex skill files."""
 from pathlib import Path
 import argparse
-import json
 import os
 import re
 
+import kit
 from kit import digest, version
 
 QA = Path(__file__).resolve().parent.parent
@@ -33,6 +33,15 @@ def sources():
     return modules
 
 
+def supervisor_files():
+    folder=QA/'qa-supervisor'
+    result={kit.SUPERVISOR+name:kit.checked(folder/name).read_bytes() for name in (ENTRY,'VERSION')}
+    if (result[kit.SUPERVISOR+'VERSION']!=(SKILL/'VERSION').read_bytes()
+            or not result[kit.SUPERVISOR+ENTRY].startswith(b'---\nname: qa-supervisor\n')):
+        raise ValueError('Проверьте имя и версию qa-supervisor')
+    return result
+
+
 def handbook(files):
     body = files[ENTRY].decode('utf8')
     body = re.sub(r'\[([^\]]+)\]\(references/[a-z0-9-]+\.md\)', r'«\1»', body)
@@ -40,6 +49,8 @@ def handbook(files):
     for rel, data in files.items():
         if rel.startswith('references/'):
             parts.append(re.sub(r'^# ', '## ', data.decode('utf8').strip()))
+    reviewer=supervisor_files()[kit.SUPERVISOR+ENTRY].decode('utf8').split('\n---\n',1)[1].strip()
+    parts.append(re.sub(r'^# ', '## ', reviewer))
     return ('\n\n'.join(parts) + '\n').encode('utf8')
 
 
@@ -56,22 +67,11 @@ def put(target, data):
 
 
 def install(files):
-    home = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex') / 'skills' / 'qa-acceptance'
-    meta = home / '.qa-installed.json'
-    if any(linked(p) for p in (home, home/'references', meta)):
-        raise ValueError('Каталог установленного навыка содержит ссылку')
-    saved = json.loads(meta.read_text('utf8')) if meta.is_file() else {ENTRY: OLD}
-    # Preflight the complete set before replacing a single section.
-    for rel, data in files.items():
-        path = home / rel
-        if linked(path) or (path.exists() and digest(path.read_bytes()) not in {saved.get(rel), digest(data)}):
-            raise ValueError(f'Обнаружена отдельная правка {path}. Сравните версии.')
-    for rel, data in files.items():
-        if rel != ENTRY:
-            put(home/rel, data)
-    put(home/ENTRY, files[ENTRY])
-    put(meta, json.dumps({rel: digest(blob) for rel, blob in files.items()}, indent=2).encode('ascii'))
-    print(home / ENTRY)
+    home = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex').absolute()
+    modules={kit.SKILL+name:data for name,data in files.items()}
+    modules.update(supervisor_files())
+    kit.apply(kit.profile_changes(home,{},modules,legacy=True))
+    print(home/'skills/qa-acceptance',home/'skills/qa-supervisor')
 
 
 def main():

@@ -174,6 +174,8 @@ s.image=b'\xff\xd8\xff'+bytes(20)
 s.filename=hub.digest(s.image)+'.jpg'
 s.files={'one.jpg':s.image,'two.mp4':b'0000ftypisom'+bytes(20)}
 example=json.loads((ROOT/'examples/desktop.json').read_text('utf8'))
+offline=dict(unavailable='Учебная проверка транспорта без независимого исполнителя.')
+example['supervision']=offline
 store={}
 def vault(url,token=None):
     if token:
@@ -224,7 +226,7 @@ def exercise_supplements(run_cli,c):
     s.images=images
     prior=s.files
     s.files=images
-    payload=dict(requestKey=secrets.token_hex(16),facts=dict(task='901',release='test.1',branch='canary',
+    payload=dict(requestKey=secrets.token_hex(16),supervision=offline,facts=dict(task='901',release='test.1',branch='canary',
         frontend='ui-123',backend='api-456',mode='supplement',checks=[check(9)]))
     def execute(action,request=payload):
         return run_cli([action],hub.packed(request))
@@ -289,9 +291,17 @@ def exercise_supplements(run_cli,c):
     bad=deepcopy(payload)
     bad['facts']['frontend']='missing'
     assert execute('send',bad)[2] and len(s.keys)==start
+    import supervisor
+    reviewed=deepcopy(payload)
+    del reviewed['supervision']
+    proof=dict(independent=True,stamp=supervisor._transition(reviewed,'result')['stamp'],findings=[])
+    reviewed['supervision']=supervisor._transition(dict(reviewed,answer=proof),'result',sources={'T':'test'},readings={})['supervision']
+    stale=deepcopy(reviewed)
+    stale['facts']['checks'][0]['cells']['pc']['detail']='Другое наблюдение.'
+    assert execute('send',stale)[2] and len(s.keys)==start
     before=len(s.calls)
     with patch.object(hub,'open_browser') as browser:
-        result,_,err=execute('send')
+        result,_,err=execute('send',reviewed)
         assert not err and result['saved'] and result['reportUrl'].endswith('/r/'+s.id+'/'),err
         browser.assert_called_once()
     assert len(s.keys)==start+1 and sum('/media/' in path for path in s.calls[before:])==10
@@ -380,6 +390,7 @@ def exercise_cases(run_cli,c):
               backend='test-server',casePreparation='Подготовьте пустую палитру.',
               checks=[scenario(n) for n in range(1,7)])
     def send(data,files=None):
+        data=dict(data,supervision=offline)
         command=['send']+(['--media-stdin'] if files else [])
         raw=hub.media_input(data,files) if files else hub.packed(data)
         before=len(s.keys)
@@ -632,15 +643,18 @@ def exercise():
         clean=dict(task='901',checks=[dict(id='C1',name='Icon',cells={'pc':'pass'})])
         reject(hub.md.report,clean)
         clean['checks'][0]['cells']['pc']=dict(status='pass',detail='Значок виден')
+        import supervisor
+        proof=dict(independent=True,stamp=supervisor._transition(clean,'result')['stamp'],findings=[])
+        review=supervisor._transition(dict(clean,answer=proof),'result',sources={'T':'test'},readings={})['supervision']
         for flags in ([],['--approve']):
-            result=run_cli(['send','--platforms','pc',*flags],hub.packed(clean))[0]
+            result=run_cli(['send','--platforms','pc',*flags],hub.packed(dict(clean,supervision=review)))[0]
             assert result==dict(saved=True,id=s.id,opened=True,reportUrl=page)
         assert s.keys[-1]==s.keys[-2] and not s.saved[s.keys[-1]]['issues']
         # A retry and a second independent run may have exactly the same facts.
         before=len(s.saved)
         first,second=secrets.token_hex(16),secrets.token_hex(16)
         for key in (first,first,second):
-            payload=dict(requestKey=key,facts=clean)
+            payload=dict(requestKey=key,facts=clean,supervision=review)
             result=run_cli(['send'],hub.packed(payload))[0]
             assert result['saved'] and s.keys[-1]==key
         assert len(s.saved)==before+2 and s.saved[first]==s.saved[second]

@@ -71,12 +71,56 @@ async function inputExercise(browser) {
  }
  return rows
 }
+async function displayExercise(browser) {
+ const batches=[]
+ for (const fault of ['clean','caption','plural','summary','total','deadline','counter']) {
+  const page=await browser.newPage({serviceWorkers:'block'})
+  try {
+   await page.route('**/*',r=>r.abort())
+   await page.setContent(`<select><option>week</option><option>year</option></select>
+    <input type=number name="repeat.period" value="1"><button>+</button>
+    <aside></aside><output></output><p></p><time></time><b></b>
+    <script>
+     const fault=${JSON.stringify(fault)}, input=document.querySelector('input')
+     function render(){
+      const n=Number(input.value), shown=fault==='caption'?1:n
+      const suffix=fault==='plural'||shown<5?'года':'лет'
+      document.querySelector('aside').textContent='Повторяется '+(shown===1?'каждый год':'раз в '+shown+' '+suffix)+' 15 апреля'
+      document.querySelector('output').textContent=(n===1||fault==='summary'?'Каждый год':'Раз в '+n+(n<5?' года':' лет'))+', 15 апреля'
+      document.querySelector('p').textContent=((fault==='total'?1:n)*75)+' ₽'
+      document.querySelector('time').textContent=(10+(fault==='deadline'?1:n))+' мая'
+      document.querySelector('b').textContent=String(fault==='counter'?1:n)
+     }
+     document.querySelector('select').onchange=render
+     document.querySelector('button').onclick=()=>{input.stepUp();render()}
+    </script>`)
+   await page.selectOption('select','year')
+   const samples=[]
+   for(let n=1;n<=5;n++){
+    if(n>1)await page.click('button')
+    if(n===4)continue
+    samples.push(await page.evaluate(()=>{
+     const read=selector=>document.querySelector(selector).textContent
+     const field=document.querySelector('input')
+     return {display:{target:field.name,variant:document.querySelector('select').value,value:field.value},
+       hint:read('aside'),summary:read('output'),total:read('p'),deadline:read('time'),counter:read('b')}
+    }))
+   }
+   batches.push(samples)
+  }finally{await page.close()}
+ }
+ return batches
+}
 ;(async()=>{
  const examples=JSON.parse(fs.readFileSync(0,'utf8'))
  const files=Object.keys(examples)
  assert(files.length,'Pass one or more synthetic examples for the template')
  const browser=await chromium.launch({channel:process.env.QA_BROWSER||'chrome'})
  try {
+ if(process.argv.includes('--displays')){
+  console.log(JSON.stringify(await displayExercise(browser)))
+  return
+ }
  if(process.argv.includes('--inputs')){
   console.log(JSON.stringify(await inputExercise(browser)))
   return

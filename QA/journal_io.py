@@ -281,8 +281,13 @@ def investigate(client,a):
     if row is not None:
         verify_selection(doc,a.task,row,a.platform)
     if a.scope:
-        return dict(report=report,run=run,mode=doc['mode'],complete=doc['complete'],sources=doc['sources'],
+        import supervisor
+        result=dict(report=report,run=run,mode=doc['mode'],complete=doc['complete'],sources=doc['sources'],
                     scope=[e for e in doc['events'] if e['kind'] in ('scope','plan','setup','change','gap')])
+        stats=supervisor.stats_from(doc)
+        if stats is not None:
+            result['supervisor']=stats
+        return result
     checks=analyze(doc)
     reviews=read(client,report,run,reviews=True,**filt)
     result=dict(journal=doc,checks=checks,reviews=reviews)
@@ -484,7 +489,7 @@ def main(args):
         params=hub.read_input(sys.stdin.buffer,False)[0]
         events=params.pop('events',[])
         if a.action=='start':
-            need(params.keys()<={'sources','task','base','plan','audit'},'Проверьте входные данные журнала.')
+            need(params.keys()<={'sources','task','base','plan','audit','supervision'},'Проверьте входные данные журнала.')
             doc=j.start(a.mode,**params)
         else:
             need('journal' in params and params.keys()<={'journal','plan','audit','analogs'}

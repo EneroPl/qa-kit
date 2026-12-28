@@ -176,6 +176,91 @@ def verify_selection(doc,task,row,platform):
     need(cases==expected,'Сценарии журнала не совпадают с выбранной частью прогона.')
 
 
+def verify_risks(snapshot,facts):
+    task=str(facts.get('task',''))
+    release=str(facts.get('release',''))
+    need(isinstance(snapshot,dict) and set(snapshot)=={'task','release','branch','runs','open'}
+         and j.matches(md.TASK,task) and j.matches(r'[A-Za-z0-9][A-Za-z0-9_.+-]{0,99}',release)
+         and snapshot['task']==task and snapshot['release']==release
+         and isinstance(snapshot['branch'],str) and snapshot['branch']==(facts.get('branch') or '') and type(snapshot['runs']) is int
+         and snapshot['runs']>=0,'Сверьте историю задачи, релиза и ветки.')
+    seen=set()
+    for row in md.rows(snapshot,'open'):
+        need(snapshot['runs'] and set(row)=={'id','name'} and j.identifier(row['id']) not in seen
+             and md.audit_text(row['name']),'Повтор или неизвестный риск.')
+        seen.add(row['id'])
+
+
+def risk_name(text):
+    # Never echo raw logs, URLs or private fields from historical reports.
+    try:
+        return j.safe(' '.join(text.split()))[:230]
+    except qa.Problem:
+        return 'Проверьте закрытые данные по исходному ID в журнале.'
+
+
+def risks(client,task,release,branch=''):
+    """Only signals, never statuses. No cross-task, cross-release or cross-branch matches."""
+    need(j.matches(r'[A-Za-z0-9][A-Za-z0-9_.+-]{0,99}',release),'Укажите номер или точный тег релиза.')
+    selected=find(client,task,release=release)['runs']
+    need(len({(r['rid'],r['tag']) for r in selected})<=1,'Неоднозначный релиз. Укажите точный ID.')
+    pending={}
+    reports={}
+    count=0
+    for row in sorted(selected,key=lambda r:(r['ended'],r['started'],r['report'],r['run'])):
+        report=row['report']
+        if report not in reports:
+            raw=hub.document(client,report,'report.json')
+            verify_report(raw,task,row)
+            need(isinstance(raw.get('branch') or '',str) and isinstance(raw.get('context') or '',str),
+                 'Нельзя разобрать сведения из прошлого отчёта.')
+            reports[report]=dict(branch=raw.get('branch') or '',context=raw.get('context') or '',
+                checks={c['id']:c.get('name') or c['id'] for c in md.rows(raw,'checks')})
+        meta=reports[report]
+        if branch and meta['branch'] and meta['branch']!=branch:
+            continue
+        doc=read(client,report,row['run'])
+        verify_selection(doc,task,row,None)
+        count+=1
+        def remember(key,label):
+            pending[j.risk_id(task,row['rid'],meta['branch'],key)]=risk_name(label)
+        if bool(branch)!=bool(meta['branch']):
+            remember(report,'Не удалось подтвердить ветку прежней проверки. Сверьте применимость.')
+        for e in doc['events']:
+            if e['origin']=='kit' and e.get('effect') in ('riskOpen','riskDone'):
+                key=j.identifier(e.get('evidence'))
+                if e['effect']=='riskOpen':
+                    pending.setdefault(key,risk_name(e['text']))
+                else:
+                    pending.pop(key,None)
+            elif e['kind']=='decision' and e.get('status') not in ('na','pass','Исправлен'):
+                case=e['case']
+                label=meta['checks'].get(case,case)
+                platform=e.get('platform','')
+                remember((case,label,platform,e.get('bug'),e.get('systemIndex')),
+                         f"{case}/{platform} · {label} · {e.get('status')}")
+            elif e['kind']=='gap' and e.get('effect')!='auditGap':
+                remember((e.get('case'),e.get('platform'),e['text']),e['text'])
+        # Older clients could mention failed suites only in the report context.
+        if tuple(map(int,doc['skill'].split('.')))<(3,0,5):
+            for sentence in re.split(r'(?<=[.!?])\s+|\n+',meta['context']):
+                if re.search(r'тест|vitest|jest',sentence,re.I) and re.search(
+                        r'не прош|падени|упал|failed|сбо[йя]|не проверял',sentence,re.I):
+                    remember(sentence,'Сигнал из старого отчёта · '+sentence)
+    result=dict(task=task,release=release,branch=branch,runs=count,
+                open=[dict(id=k,name=v) for k,v in sorted(pending.items())])
+    verify_risks(result,result)
+    return result
+
+
+def check_risks(client,facts):
+    snapshot=(facts.get('audit') or {}).get('history')
+    if snapshot and 'unavailable' not in snapshot:
+        verify_risks(snapshot,facts)
+        current=risks(client,snapshot['task'],snapshot['release'],snapshot['branch'])
+        need(snapshot==current,'История задачи изменилась. Обновите journal risks и сверьте план до отправки.')
+
+
 def investigate(client,a):
     row=None
     need((a.report is None)==(a.run is None),'Для известного прогона нужны оба ID отчёта и прогона.')
@@ -364,6 +449,10 @@ def main(args):
     begin.add_argument('mode',choices=j.MODES)
     actions.add_parser('append',help='Добавить текущие события в объект из stdin')
     search=actions.add_parser('find',help='Найти свои прогоны по номеру основной задачи')
+    prior=actions.add_parser('risks',help='Собрать открытые риски перед полной приёмкой')
+    prior.add_argument('task')
+    prior.add_argument('--release',required=True)
+    prior.add_argument('--branch',default='')
     search.add_argument('task')
     search.add_argument('--report',help='Ограничить поиск одним отчётом этой задачи')
     search.add_argument('--names',action='store_true',help='Добавить названия только найденных сценариев')
@@ -395,11 +484,16 @@ def main(args):
         params=hub.read_input(sys.stdin.buffer,False)[0]
         events=params.pop('events',[])
         if a.action=='start':
-            need(params.keys()<={'sources','task','base','plan'},'Проверьте входные данные журнала.')
+            need(params.keys()<={'sources','task','base','plan','audit'},'Проверьте входные данные журнала.')
             doc=j.start(a.mode,**params)
         else:
-            need('journal' in params and params.keys()<={'journal','plan'},'Ожидается текущий журнал и новые события.')
+            need('journal' in params and params.keys()<={'journal','plan','audit','analogs'}
+                 and isinstance(params.get('analogs',{}),dict),'Ожидается текущий журнал и новые события.')
             doc=j.validate(params['journal'])
+            if 'audit' in params:
+                j.mark_audit(doc,params['audit'])
+            for bug,review in params.get('analogs',{}).items():
+                j.mark_analogs(doc,bug,review)
             j.add_plan(doc,params.get('plan',[]))
         for event in events:
             j.record(doc,**event)
@@ -409,7 +503,9 @@ def main(args):
     if a.action=='list':
         print(qa.inline({'runs':list_runs(client,a.report)}))
         return
-    if a.action=='find':
+    if a.action=='risks':
+        result=risks(client,a.task,a.release,a.branch)
+    elif a.action=='find':
         result=find(client,a.task,case=a.case,platform=a.platform,release=a.release,mode=a.mode,
                     report=a.report,names=a.names)
     elif a.action=='investigate':

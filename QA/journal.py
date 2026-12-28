@@ -1,5 +1,6 @@
 """QA Journal v1. Structured, in-memory observations only. No file or network I/O."""
 from copy import deepcopy
+import hashlib
 import json
 import re
 import secrets
@@ -142,13 +143,207 @@ def validate(doc,*,final=False):
     return doc
 
 
-def start(mode,*,sources=(),base=None,task=None,plan=()):
+def risk_id(*parts):
+    raw=json.dumps(parts,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf8')
+    # Short, deterministic, non-personal references in the existing evidence field.
+    return 'risk-'+hashlib.sha256(raw).hexdigest()[:20].translate(str.maketrans('0123456789','ghijklmnop'))
+
+
+def audit_stamp(audit):
+    return risk_id({k:v for k,v in audit.items() if k not in ('suites','noTests')})
+
+
+def mark_audit(log,audit):
+    need(log['mode']=='full' and isinstance(audit,dict),'Аудит плана относится к полной проверке.')
+    if any(e['kind']=='action' for e in log['events']):
+        need(any(e.get('effect')=='planAudit' and e['origin']=='kit' for e in log['events'])
+             and log['events'][-1]['kind']=='change','До дополнения аудита запишите основание change.')
+    record(log,'scope','Состав рисков перед проверкой.',effect='planAudit',
+           evidence=audit_stamp(audit),origin='kit')
+
+
+def analog_stamp(bug,review):
+    return risk_id(bug,{k:v for k,v in review.items() if k!='targets'})
+
+
+def mark_analogs(log,bug,review):
+    """Freeze the discovered surface before adding checks. Outcomes come later."""
+    need(isinstance(review,dict),'Нужна сверка аналогов по одному багу.')
+    record(log,'change','Проверка общей логики · '+identifier(bug)+' · '+md.audit_text(review.get('source')),
+           effect='analogScan',evidence=analog_stamp(bug,review),origin='kit',bug=bug)
+
+
+def verify_analog(log,facts,row):
+    case,p,bug=row['case'],row['client'],row['bug']
+    label=f'{case}/{p} — '
+    detail=next(c for c in facts['checks'] if c['id']==case)['cells'][p]['detail']
+    stamp=analog_stamp(bug,facts['analogs'][bug])
+    events=log['events']
+    marks=[i for i,e in enumerate(events) if e['kind']=='change' and e.get('effect')=='analogScan'
+           and e.get('evidence')==stamp and e['origin']=='kit' and 'at' in e]
+    seed=next((i for i,e in enumerate(events) if e['kind']=='observe' and e.get('case')==row['primary']
+               and e.get('platform')==p and e.get('status') in {'fail',*md.REOPEN}),None)
+    need(marks and (seed is None or marks[-1]>seed),label+'после находки зафиксируйте состав аналогов.')
+    relevant=[(i,e) for i,e in enumerate(events) if e.get('case')==case and e.get('platform')==p
+              and e['origin']!='summary' and 'at' in e]
+    attempt=max((e.get('attempt',1) for _,e in relevant if e['kind']=='action'),default=0)
+    actions=[i for i,e in relevant if e['kind']=='action' and e.get('attempt',1)==attempt]
+    need(actions,label+'нет действий в этой попытке.')
+    start,end=actions[0],actions[-1]
+    issue=next(b for i,b in enumerate(facts['issues']) if b.get('id',f'B-{i+1:02d}')==bug)
+    systems=history.systems(issue,facts.get('configurations',{}))['systems']
+    actual=[e['system'] for _,e in relevant if 'system' in e and e.get('attempt',1)==attempt]
+    need(actual and any(all(compatible(s,device) and
+             ('viewport' not in s or s['viewport']==device.get('viewport',s['viewport']))
+             for device in actual) for s in systems),
+         label+'другая конфигурация проверки аналога.')
+    # A check completed before discovery in this same run can be reused.
+    observations=[(i,e) for i,e in relevant if i>end and e['kind']=='observe' and e.get('attempt',1)==attempt
+                  and e.get('phase','final')=='final' and e.get('effect')=='main']
+    need(observations and observations[-1][1]['text']==detail and observations[-1][1]['status']==row['basis'],
+         label+'итог аналога расходится с наблюдением.')
+    need(any(m<start for m in marks) or (seed is not None and observations[-1][0]<seed),
+         label+'состав аналогов указан после начала смежного сценария.')
+
+
+def input_stamp(kind,case,p,probe,attempt=None):
+    return 'input-'+risk_id(kind,case,p,probe,attempt)
+
+
+def plan_stamp(spec,p):
+    """Freeze each added scenario at its own boundary, independently of baseline review."""
+    selected={k:spec[k] for k in ('id','source','expected','role','precondition','risk','basis','input','effects','actions')
+              if spec.get(k)}
+    return 'spec-'+risk_id(p,selected)
+
+
+def verify_inputs(facts,groups):
+    """Bind the actual control and result to one attempt. Do not transmit user-entered values."""
+    specs=md.input_plan(facts)
+    checks={row['id']:row for row in md.rows(facts,'checks')}
+    for (case,p,bug,index),events in groups.items():
+        spec=specs.get(case,{})
+        config=spec.get('input')
+        stamps=[e for e in events if e.get('evidence','').startswith('input-risk-')]
+        label=case+'/'+p+' — '
+        plans=[i for i,e in enumerate(events) if e['kind']=='plan' and e.get('effect')=='main']
+        if plans and case in specs and facts.get('plan'):
+            last=events[plans[-1]]
+            if last.get('evidence','').startswith('spec-risk-'):
+                need(last['evidence']==plan_stamp(spec,p),label+'изменены условия записанного сценария.')
+        if not config:
+            need(not stamps,label+'из плана пропала проверка ввода.')
+            continue
+        cell=checks.get(case,{}).get('cells',{}).get(p,{})
+        if not isinstance(cell,dict) or cell.get('status') not in ('pass','fail'):
+            continue
+        probe=cell.get('probe')
+        need(isinstance(probe,dict),label+'отсутствуют фактические данные поля.')
+        attempt=max((e.get('attempt',1) for e in events if e['kind']=='action'),default=0)
+        actions=[i for i,e in enumerate(events) if e['kind']=='action' and e.get('attempt',1)==attempt]
+        anchor={k:probe.get(k) for k in ('target','via')}
+        expected={'plan':plan_stamp(spec,p),
+                  'action':input_stamp('action',case,p,anchor,attempt),
+                  'observe':input_stamp('observe',case,p,probe,attempt)}
+        def match(e):
+            return e['origin']!='summary' and 'at' in e and e.get('evidence')==expected.get(e['kind'])
+        final=[i for i,e in enumerate(events) if e['kind']=='observe' and e.get('attempt',1)==attempt
+               and e.get('effect')=='main' and e.get('phase','final')=='final']
+        need(plans and actions and final and plans[-1]<actions[0]<=actions[-1]<final[-1]
+             and all(match(events[i]) for i in (plans[-1],actions[0],final[-1]))
+             and events[final[-1]]['status']==cell['status'] and events[final[-1]]['text']==cell.get('detail'),
+             label+'сверьте исходную цель, действие и чтение этой попытки с матрицей.')
+        steps=checks[case].get('actions',[])
+        steps=[steps] if isinstance(steps,str) else steps
+        need(steps and steps[0]==events[actions[0]]['text'] and steps[-1]==events[actions[-1]]['text'],
+             label+'шаги расходятся с действиями текущей попытки.')
+        if config['flow']!='effect' and cell['status']=='pass':
+            need(len(actions)>=2,label+'снимите наблюдение после повторного открытия.')
+
+
+def audit_events(log,facts,groups):
+    audit=facts.get('audit')
+    result=md.plan_audit(facts,final=True) if facts['mode']!='supplement' else dict(records=[],gaps=[])
+    analog=md.analog_audit(facts)
+    result['records'].extend(analog['records'])
+    result['gaps'].extend(analog['gaps'])
+    inputs=md.input_audit(facts)
+    result['records'].extend(inputs['records'])
+    result['gaps'].extend(inputs['gaps'])
+    verify_inputs(facts,groups)
+    latest={}
+    for e in log['events']:
+        need(e.get('effect') not in ('riskOpen','riskDone','auditGap','riskBasis'),
+             'Итоги аудита добавляет клиент.')
+        if e.get('effect')=='analogScan':
+            need(e['kind']=='change' and e['origin']=='kit' and 'at' in e and 'bug' in e,
+                 'Для сверки аналогов используйте mark_analogs.')
+            latest[e['bug']]=e.get('evidence')
+    for bug,stamp in latest.items():
+        review=facts.get('analogs',{}).get(bug)
+        if review is not None:
+            need(stamp==analog_stamp(bug,review),bug+' — после сверки изменены привязки или методы.')
+    if audit and facts['mode']=='full':
+        marks=[i for i,e in enumerate(log['events']) if e.get('effect')=='planAudit' and
+               e['kind']=='scope' and e['origin']=='kit' and 'at' in e]
+        first=next((i for i,e in enumerate(log['events']) if e['kind']=='action'),len(log['events']))
+        need(marks and marks[0]<first and log['events'][marks[-1]].get('evidence')==audit_stamp(audit),
+             'До действий передайте audit в journal.start. Изменения требуют основания и сверки плана.')
+        need(all(log['events'][i-1]['kind']=='change' for i in marks if i>first),
+             'После начала проверки дополнение аудита требует change.')
+        sources={s['id'] for s in log['sources']}
+        need(set(audit.get('roleSources',{}))<=sources,'Нет исходного материала для сверки ролей.')
+        need(set(audit.get('inventory',{}))<=sources,'Не все материалы указаны в источниках журнала.')
+        for role,proof in audit.get('access',{}).items():
+            if 'case' in audit.get('roles',{}).get(role,{}) and isinstance(proof,dict) and proof.get('source') in sources:
+                record(log,'scope',' · '.join([role,proof['state'],proof['evidence']]),origin='kit',
+                       source=proof['source'],effect='riskBasis')
+        for spec in md.rows(facts,'plan'):
+            if spec.get('source'):
+                need(spec['source'] in sources,'Неизвестный источник плана '+spec['id']+'.')
+    for row in result['records']:
+        group=row['group']
+        case=row.get('case')
+        if group=='analog' and case and row['state']=='checked':
+            verify_analog(log,facts,row)
+        if group in md.BOUNDARY and row['state']=='checked':
+            c=next(item for item in facts['checks'] if item['id']==case)
+            effect=md.BOUNDARY[group]
+            for key,events in groups.items():
+                if key[0]!=case or c['cells'].get(key[1],{}).get('status')!='pass':
+                    continue
+                attempt=max((e.get('attempt',1) for e in events if e['kind']=='action'),default=0)
+                steps=[e for e in events if e.get('attempt',1)==attempt and e['kind']=='action'
+                       and e['origin']!='summary' and 'at' in e]
+                need(len(steps)>=2,case+' — отдельно зафиксируйте действие после перехода.')
+                for name,phase,field in [(effect,'transition',effect),('main','final','detail')]:
+                    start,end=observation_window(events,attempt,phase)
+                    observed=[e for e in events[start+1:end] if e['kind']=='observe'
+                              and e.get('attempt',1)==attempt and e.get('effect')==name
+                              and e.get('phase','final')==phase and e['origin']!='summary' and 'at' in e]
+                    need(observed and observed[-1]['status']=='pass' and
+                         observed[-1]['text'] in c['cells'][key[1]][field],
+                         case+' — наблюдение '+name+' расходится с журналом.')
+        key=row.get('id') or risk_id(group,row['name'],row['source'])
+        text=' · '.join(filter(None,[group,row['name'],row.get('run'),row['source'],case,row.get('basis')]))
+        if row['state']=='open':
+            record(log,'gap',text,effect='riskOpen',evidence=key,origin='kit')
+        else:
+            effect='riskDone' if group=='prior' else 'riskBasis'
+            record(log,'scope',text,effect=effect,evidence=key,origin='kit')
+    if result['gaps']:
+        record(log,'gap','Аудит плана — '+result['gaps'][0][:550],effect='auditGap',origin='kit')
+
+
+def start(mode,*,sources=(),base=None,task=None,plan=(),audit=None):
     log=dict(schema=1,run=secrets.token_hex(8),mode=mode,started=now(),events=[],
              skill=(qa.ROOT/'qa-acceptance'/'VERSION').read_text('ascii').strip(),sources=deepcopy(list(sources)))
     if base is not None:
         log['base']=base
     if task is not None:
         log['task']=str(task)
+    if audit is not None:
+        mark_audit(log,audit)
     add_plan(log,plan)
     return validate(log)
 
@@ -187,6 +382,8 @@ def add_plan(log,plan):
                 if p not in spec.get('platforms',scope):
                     continue
                 fields=dict(ref,effect=effect)
+                if effect=='main':
+                    fields['evidence']=plan_stamp(row,p)
                 if 'source' in spec:
                     fields['source']=spec['source']
                 need('source' in fields,'Укажите источник ожидания '+ref['case']+'/'+p+'.')
@@ -196,8 +393,13 @@ def add_plan(log,plan):
     log['events'].extend(events)
 
 
-def record(log,kind,text,*,origin='manual',**fields):
+def record(log,kind,text,*,origin='manual',probe=None,**fields):
     """Call at the actual boundary. Imported summaries have no fabricated timestamp."""
+    if probe is not None:
+        need(kind in ('action','observe') and isinstance(probe,dict) and 'evidence' not in fields,
+             'Привяжите наблюдение ввода к действию или итогу.')
+        fields['evidence']=input_stamp(kind,fields.get('case'),fields.get('platform'),probe,
+                                       fields.get('attempt',1))
     event=dict(kind=kind,text=text,origin=origin,**deepcopy(fields))
     if origin!='summary':
         event.setdefault('at',now())
@@ -216,7 +418,7 @@ def perform(log,action,text,*,case,platform,attempt=1,**fields):
         raise
 
 
-def measure(log,probe,*,case,platform,effect,phase,attempt=1,**fields):
+def measure(log,probe,*,case,platform,effect,phase,attempt=1,confirmed=None,**fields):
     """Call a read-only UI or API probe once. Return its bool without recording raw output."""
     ref=dict(case=case,platform=platform,effect=effect,attempt=attempt,phase=phase,**fields)
     try:
@@ -225,7 +427,8 @@ def measure(log,probe,*,case,platform,effect,phase,attempt=1,**fields):
     except Exception:
         record(log,'gap','Измерение не завершено.',origin='driver',**ref)
         raise
-    record(log,'observe','Ожидание подтверждено.' if ok else 'Ожидание нарушено.',
+    record(log,'observe',(safe(confirmed) if confirmed is not None else 'Ожидание подтверждено.')
+           if ok else 'Ожидание нарушено.',
            status='pass' if ok else 'fail',origin='driver',**ref)
     return ok
 
@@ -513,6 +716,13 @@ def prepare(payload,report,*,base=None):
             need(status in ('pass','Исправлен') and any(e['kind']=='change' for e in later),
                  f'{case}/{p} — в журнале остался провал без соответствующего результата проверки.')
     failed_cells={key[:2] for key in failed_units}
+    audit_facts=facts
+    if facts['mode']=='supplement':
+        # A new sibling can reference an original card by ID only. Import its identity and
+        # configuration, never the earlier attempts or observations into this journal.
+        relevant=set(facts.get('analogs',{})) | {b.get('id') for b in md.rows(facts,'issues')}
+        audit_facts=dict(facts,issues=[b for b in report['issues'] if b['id'] in relevant])
+    audit_events(log,audit_facts,groups)
     complete=bool(log['sources'] and results)
     builds=[]
     for name,label in [('frontend','Клиент'),('backend','API')]:

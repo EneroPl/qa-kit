@@ -1,13 +1,86 @@
-// Run only when changing the shared layout or investigating an actual report defect.
+// Synthetic fixtures only. No account, server, user records or real report.
 const fs=require('node:fs')
 const {chromium}=require(process.env.QA_PLAYWRIGHT||'playwright')
 const assert=require('node:assert/strict'),path=require('node:path')
+
+async function inputExercise(browser) {
+ const rows=[]
+ // Only the form and the intercepted server see the selected fault.
+ for(const fault of ['clean','wrong-target','blur','silent','payload','response','read','reload','arrows','clean-arrows']) {
+  const ctx=await browser.newContext({serviceWorkers:'block'})
+  try {
+   let stored='3',written=null,response=null,reads=0
+   await ctx.route('**/*',async route=>{
+    const request=route.request(),url=new URL(request.url())
+    if(url.origin!=='https://exercise.invalid')return route.abort()
+    if(url.pathname==='/value'){
+     if(request.method()==='POST'){
+      written=request.postData()
+      response=fault==='response'?'error':'ok'
+      if(response==='ok')stored=written
+      return route.fulfill({status:response==='ok'?200:409,body:response})
+     }
+     reads++
+     return route.fulfill({body:(fault==='read'&&reads===2 || fault==='reload'&&reads===3)?'3':stored})
+    }
+    if(url.pathname!=='/')return route.abort()
+    await route.fulfill({contentType:'text/html',body:`<input id="a" name="rules.small" value="3">
+     <input id="b" name="rules.large" value="3"><button>Save</button><output></output>
+     <script>
+     const fault=${JSON.stringify(fault)},field=document.getElementById('b')
+     let draft,arrow=false
+     fetch('/value').then(r=>r.text()).then(v=>{field.value=v;document.body.dataset.ready='1'})
+     field.onkeydown=e=>{
+      if(e.key==='ArrowUp'){
+       e.preventDefault();arrow=true;field.value=Number(field.value)+1
+      }
+     }
+     field.onblur=()=>{draft=field.value;if(fault==='blur')field.value='3'}
+     document.querySelector('button').onclick=async()=>{
+      field.value=draft||'3'
+      if(fault!=='silent')await fetch('/value',{method:'POST',body:fault==='payload'||(fault==='arrows'&&arrow)?'3':field.value})
+      document.querySelector('output').textContent=await (await fetch('/value')).text()
+     }
+     </script>`})
+   })
+   const page=await ctx.newPage()
+   await page.goto('https://exercise.invalid/')
+   await page.waitForSelector('body[data-ready]')
+   const el=page.locator(fault==='wrong-target'?'#a':'#b')
+   const target=await el.getAttribute('name'), stages={before:await el.inputValue()}
+   const via=fault.endsWith('arrows')?'arrows':'typing'
+   if(via==='typing'){
+    await el.fill('')
+    await el.pressSequentially('5')
+   }else{
+    await el.press('ArrowUp');await el.press('ArrowUp')
+   }
+   stages.input=await el.inputValue()
+   await el.blur()
+   stages.blur=await el.inputValue()
+   await page.locator('button').click()
+   await page.waitForSelector('output:not(:empty)')
+   stages.close=await el.inputValue()
+   if(written!==null)Object.assign(stages,{request:written,response})
+   stages.read=await page.locator('output').textContent()
+   await page.reload()
+   await page.waitForSelector('body[data-ready]')
+   stages.reload=await page.locator('#b').inputValue()
+   rows.push({target,via,stages})
+  } finally {await ctx.close()}
+ }
+ return rows
+}
 ;(async()=>{
  const examples=JSON.parse(fs.readFileSync(0,'utf8'))
  const files=Object.keys(examples)
  assert(files.length,'Pass one or more synthetic examples for the template')
  const browser=await chromium.launch({channel:process.env.QA_BROWSER||'chrome'})
  try {
+ if(process.argv.includes('--inputs')){
+  console.log(JSON.stringify(await inputExercise(browser)))
+  return
+ }
  for(const file of files){
   const ctx=await browser.newContext({viewport:{width:1280,height:900}})
   const p=await ctx.newPage(),failures=[]

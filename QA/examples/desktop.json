@@ -12,7 +12,19 @@
     "gaps": {"C-01": {"ios": "Приложение было недоступно. Повторите смену имени на iPhone."}},
     "cleanup": "Удалите только созданный для проверки проект."
   },
-  "plan": [{"id":"C-01","platforms":["pc","a17","ios"],"role":"Редактор",
+  "audit": {
+    "inventory":{"T":{"kind":"task","count":1,"stamp":"1c011540d0055e37"},"S1":{"kind":"docs","count":1,"stamp":"de5851c984ec1593"},"M":{"kind":"design","count":1,"stamp":"a6183da26e448fe1"},"E":{"kind":"environment","count":1,"stamp":"4ac5b83511c2ba6a","hints":{"1":["Редактор"]}}},
+    "links":{"T.1":"C-01","S1.1":"C-01","M.1":"C-01","E.1":"C-01"},
+    "access":{"Редактор":{"source":"E","state":"allowed","evidence":"В учебной сессии редактор может менять название."}},
+    "roleSources":{"E":["Редактор"]},
+    "roles":{"Редактор":{"source":"E","case":"C-01"}},
+    "flows":{"Переименование и цвет":{"source":"S1","role":"Редактор","case":"C-01"}},
+    "context":{"Смена проекта":{"source":"S1","authority":"requirement","exclude":"В форме открыт один проект без переключения."}},
+    "recovery":{"Отказ сохранения":{"source":"Учебный стенд","open":"Нет управления отказом сервера."}},
+    "history":{"unavailable":"Учебные данные без подключения к сервису."},
+    "noTests":{"source":"Учебный стенд","authority":"user","exclude":"Заданы только ручные проверки."}
+  },
+  "plan": [{"id":"C-01","source":"S1","platforms":["pc","a17","ios"],"role":"Редактор",
             "precondition":"Выбран синий цвет","expected":"У проекта новое имя и прежний цвет."}],
   "checks": [{
     "id": "C-01", "name": "Сохранение цвета", "role": "Редактор",

@@ -180,12 +180,21 @@ assert not history.select(document,{'osVersion':'16','model':'Pixel 7'})
 assert len(history.select(document,{}))==1
 
 pc=dict(status='pass',detail='Вижу Б')
-check=dict(id='C1',name='Имя',actions='Открыть повторно',expected='Б',cells={'pc':pc})
-row=dict(id='C1',platforms=['pc'],expected='Б')
-good=dict(task='901',frontend='demo 42',backend='API 2',verdict='ok',plan=[row],checks=[check])
-assert md.coverage(good)['verdict']=='ok' and md.report(good)['checks']
+check=dict(id='C1',role='Владелец',precondition='Открыто имя',name='Имя',actions='Открыть повторно',expected='Б',cells={'pc':pc})
+row=dict(id='C1',source='S1',role='Владелец',precondition='Открыто имя',platforms=['pc'],expected='Б')
+good=dict(task='901',release='800',frontend='demo 42',backend='API 2',verdict='ok',plan=[row],checks=[check])
+assert md.coverage(good)['verdict']=='other'
+reject(md.report,good)
 examples=(ROOT/'qa-acceptance/references/example.md').read_text('utf8').split('```json')[1:]
 sample,question,dev,focused=[json.loads(block.split('```')[0]) for block in examples]
+audit=good['audit']=deepcopy(dev['audit'])
+audit['roleSources']={'S1':['Владелец']}
+audit['access']={'Владелец':dict(source='E',state='own',evidence='Открыта собственная запись.')}
+audit['inventory'].update(diagnostics.source_scan({'E':dict(kind='environment',text='Владелец записи.')}))
+audit['roles']={'Владелец':dict(case='C1',source='S1')}
+audit['flows']={'Открытие':dict(role='Владелец',case='C1',source='S1')}
+audit['review']=md.intake_stamp(audit,good['plan'])
+assert md.coverage(good)['verdict']=='ok' and md.report(good)['checks']
 assert md.publication(dev)['issues'][0]['fixedDuringDevelopment']
 assert history.retest_plan(focused,['pc'])['targets'][0]['systemIndex']==1
 assert md.publication(focused,['pc'])['retests'][0]['systemIndex']==1
@@ -234,11 +243,14 @@ scoped=dict(good,plan=[dict(row,role='Владелец',precondition='Черно
 assert md.coverage(scoped)['passed']==0
 reject(md.report,scoped)
 scoped['checks']=[dict(check,role='Владелец',precondition='Черновик открыт')]
+assert md.coverage(scoped)['verdict']=='other'
+scoped['audit']=dict(audit,review=md.intake_stamp(audit,scoped['plan']))
 assert md.coverage(scoped)['verdict']=='ok'
 for kind in ('technical','incidental'):
     reject(md.report,dict(good,issues=[dict(id='B1',title='Текст',actual='А',**{kind:True})]))
 for mode in ('bug','quick','regression'):
     short=dict(good,mode=mode)
+    del short['audit']
     reject(md.report,short)
     del short['verdict']
     assert md.coverage(short)['verdict']!='ok'
@@ -258,12 +270,14 @@ for status in ('fail','partial','blocked','unknown','note','skip','na','pass'):
 both=deepcopy(good)
 both['plan'][0].update(platforms=['pc','mobile'],na={'mobile':'Только ПК по требованию'})
 both['checks'][0]['cells']['mobile']=dict(status='na',detail='Вне применимости')
+both['audit']['review']=md.intake_stamp(both['audit'],both['plan'])
 assert md.coverage(both)['na']==1 and md.report(both)
 desktop_only=deepcopy(both)
 desktop_only['plan'][0]['platforms'].append('a17')
 desktop_only['checks'][0]['cells']['a17']=dict(status='na',detail='Обработчик подключён только в клиенте ПК')
 assert md.coverage(desktop_only)['verdict']=='other'
 desktop_only['plan'][0]['na']['a17']='Модуль импортируется только в настольном меню'
+desktop_only['audit']['review']=md.intake_stamp(desktop_only['audit'],desktop_only['plan'])
 assert md.coverage(desktop_only)['na']==2 and md.coverage(desktop_only)['verdict']=='ok'
 desktop_only['checks'][0]['cells']['a17']=dict(status='blocked',detail='Нет доступа к сборке')
 assert md.coverage(desktop_only)['verdict']=='other'
@@ -278,7 +292,7 @@ reject(md.verify_fix,dict(fix,unstable=True,attempts=3))
 md.verify_fix(dict(fix,unstable=True,attempts=3,occurrences=0))
 
 # A feature test retains the failure, fixes and evidence even after a green run.
-dev.update(plan=[dict(row,expected='Цвет остаётся синим.')],verdict='ok')
+dev.update(verdict='ok')
 original=deepcopy(dev)
 checked=md.report(dev)
 bug=checked['issues'][0]
@@ -351,6 +365,7 @@ multi=deepcopy(dev)
 multi['issues'][0]['systems']=[a,b]
 multi['checks'][0]['cells']={'a14':pc,'a16':pc}
 multi['plan'][0]['platforms']=['a14','a16']
+multi['audit']['review']=md.intake_stamp(multi['audit'],multi['plan'])
 multi['retests']=[dict(retest,platform='a14')]
 reject(md.report,multi)
 multi['retests'].append(dict(retest,platform='a16'))
@@ -359,6 +374,7 @@ current=deepcopy(dev)
 current['issues'][0]['systems']=[dict(a,platform='a17')]
 current['checks'][0]['cells']={'a17':pc}
 current['plan'][0]['platforms']=['a17']
+current['audit']['review']=md.intake_stamp(current['audit'],current['plan'])
 current['retests']=[dict(retest,platform='a17')]
 verified=md.report(current,['a17'])
 assert verified['issues'][0]['fixedDuringDevelopment']
@@ -399,9 +415,11 @@ print('OK: scoped device discovery, development findings, verified fixes, histor
 server=qa.platform_scope('backend')
 full=qa.platform_scope('pc,backend')
 cell=dict(status='pass',method='api',detail='После PATCH отдельный GET вернул Б')
-api=dict(id='S1',name='Запись',actions='PATCH и GET',cells={'backend':cell})
-plan=dict(id='S1',expected='Сохранено Б',platforms=server)
-data=dict(task='901',backend='demo API 2',verdict='ok',plan=[plan],checks=[api])
+api=dict(id='S1',name='Запись',role='Владелец',precondition='Открыто имя',actions='PATCH и GET',cells={'backend':cell})
+plan=dict(row,id='S1',expected='Сохранено Б',platforms=server)
+data=dict(task='901',release='800',backend='demo API 2',verdict='ok',plan=[plan],checks=[api],
+          audit=json.loads(json.dumps(audit).replace('C1','S1')))
+data['audit']['review']=md.intake_stamp(data['audit'],data['plan'])
 assert md.report(data,server)['checks'][0]['cells']['backend']['method']=='api'
 for method in (None,'ui','mock','code'):
     bad=deepcopy(data)
@@ -496,6 +514,7 @@ for state in ('pass','fail'):
     assert md.coverage(diagnostic)['verdict']=='other'
     assert md.publication(diagnostic)['checks'][0]['cells']['pc']['status']=='unknown'
 partial=dict(good,mode='regression',plan=[row,dict(row,id='C2')])
+del partial['audit']
 del partial['verdict']
 projected=md.publication(partial)
 reject(md.publication,dict(partial,plan=[]))

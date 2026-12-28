@@ -338,6 +338,14 @@ def combine(sources,fresh,options):
             before=deepcopy((checks,plan,issues,questions,retests,context))
         development |= part.get('featureDevelopment') is True
         batch=md.matrix(md.rows(part,'checks'))
+        if incoming:
+            # Only new cells can supply private observations lost in the public projection.
+            for check in part['checks']:
+                for p,raw in check['cells'].items():
+                    if isinstance(raw,dict):
+                        for marker in (*md.BOUNDARY.values(),'probe'):
+                            if marker in raw:
+                                batch[check['id']]['cells'][p][marker]=raw[marker]
         supplied=keyed(md.rows(part,'plan'),'плана')
         if incoming:
             need(batch and any(c['cells'] for c in batch.values()),'Нужны факты допроверки.')
@@ -389,7 +397,7 @@ def combine(sources,fresh,options):
         for key in dict.fromkeys([*supplied,*batch]):
             spec=supplied.get(key,{})
             row=plan.setdefault(key,dict(id=key,platforms=[]))
-            for field in ('role','precondition','risk','expected'):
+            for field in ('role','precondition','risk','expected','source','effects','input'):
                 value=spec.get(field) or checks.get(key,{}).get(field)
                 if value:
                     need(not row.get(field) or row[field]==value,'Конфликт исходного плана '+key+' / '+field+'.')
@@ -463,6 +471,12 @@ def combine(sources,fresh,options):
                _legacyPlan=legacy,
                checks=list(checks.values()),plan=list(plan.values()),issues=list(issues.values()),
                questions=list(questions.values()),retests=retests,context='\n'.join(context))
+    if 'analogs' in fresh:
+        facts['analogs']=deepcopy(fresh['analogs'])
+    if 'audit' in fresh:
+        facts['audit']=deepcopy(fresh['audit'])
+        if base.get('tag') and fresh.get('release')==base['tag']:
+            facts['release']=base['tag']
     for field in ('branch','frontend','backend'):
         if base.get(field):
             facts[field]=base[field]

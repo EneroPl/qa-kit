@@ -388,6 +388,8 @@ def send(client,payload,files,platforms,*,approved=True):
     report=md.publication(payload,platforms)
     trace=journal.prepare(payload,report)
     prepared=qa.prepare_handoffs(payload.get('facts',payload),report)
+    import journal_io
+    journal_io.check_risks(client,payload.get('facts',payload))
     result=publish_report(client,payload,report,files)
     result.update(qa.deliver_handoffs(prepared,report.get('task')))
     return with_journal(client,result,trace)
@@ -645,16 +647,19 @@ def supplement(client,payload,files,platforms,*,preview,handoff=False):
     remote,media=collect_media(sources,fresh,files)
     facts,retained,updates,changed=history.combine(sources,fresh,options)
     removed,notes=history.reconcile(facts,sources,updates,options)
-    coverage=md.evaluate(facts,None,md.matrix(facts['checks']),retained=retained)[0]
+    coverage={}
     for field in ('casePreparation','caseIds'):
         if field in fresh:
             facts[field]=fresh[field]
-    report=md.publication(facts,retained=retained,sources=sources)
+    report=md.publication(facts,retained=retained,sources=sources,review_out=coverage)
     source_ids=[r['id'] for r in sources]
     stamp=digest(packed([source_ids,report]))
     base=sources[0]
     trace=journal.prepare(payload,report,base=base['id'])
     prepared=qa.prepare_handoffs(fresh,report,title=base.get('title'))
+    if not preview and 'audit' in facts:
+        import journal_io
+        journal_io.check_risks(client,facts)
     materials=report.get('testCases',{})
     if 'caseIds' in fresh or 'casePreparation' in fresh:
         changed |= bool(materials.get('cases') and materials!=base.get('testCases'))

@@ -95,13 +95,13 @@ def deliver_handoffs(prepared,task):
     return result
 
 
-def local_report(data,scope):
+def local_report(data,scope,*,review_out=None):
     import journal
     import mdreport
     facts=data.get('facts',data)
     need('continuation' not in data and facts.get('mode')!='supplement',
          'Для допроверки используйте bot preview --handoff.')
-    report=mdreport.publication(data,scope)
+    report=mdreport.publication(data,scope,review_out=review_out)
     return report,journal.prepare(data,report)
 
 
@@ -183,9 +183,12 @@ def main(args=None):
     doctor.add_argument('--expected-sha')
     doctor.add_argument('--expected-backend-branch')
     doctor.add_argument('--expected-backend-sha')
+    commands.add_parser('source-scan',help='Разметить исходные материалы из stdin и отметить возможные роли')
+    commands.add_parser('analog-scan',help='Найти связанные поля в переданных через stdin компонентах Vue')
     coverage=commands.add_parser('coverage',help='Сверить план с фактами из stdin без отчёта')
     coverage.add_argument('--platforms',default='auto')
-    for command,label in [('retest-plan','Разделить исходные конфигурации выбранных багов до запуска'),
+    for command,label in [('plan-audit','Сверить роли, связи и риски до полного прогона'),
+                          ('retest-plan','Разделить исходные конфигурации выбранных багов до запуска'),
                           ('task-handoff','Выдать памятку по задаче из фактов без обращения к сервису'),
                           ('preflight','Проверить факты перед отправкой без сети и файлов')]:
         commands.add_parser(command,help=label).add_argument('--platforms',default='auto')
@@ -203,19 +206,39 @@ def main(args=None):
     summary.add_argument('--expected-tests',type=int)
     a = parser.parse_args(args)
     import diagnostics
-    if a.command=='android-ready':
+    if a.command=='source-scan':
+        print(inline(diagnostics.source_scan(json.loads(sys.stdin.buffer.read().decode('utf-8-sig')))))
+    elif a.command=='analog-scan':
+        print(inline(diagnostics.analog_scan(json.loads(sys.stdin.buffer.read().decode('utf-8-sig')))))
+    elif a.command=='android-ready':
         print(inline(diagnostics.android_ready(a.emulator,a.platform,a.timeout,a.sdk)))
     elif a.command=='fix-diff':
         print(inline(diagnostics.fix_diff(a.checkout,a.fix,a.tested,a.parent)))
     elif a.command=='ios-handoff':
         print(inline(ios_handoff(a)))
-    elif a.command in ('coverage','retest-plan','preflight','task-handoff'):
+    elif a.command in ('coverage','plan-audit','retest-plan','preflight','task-handoff'):
         import mdreport
         import history
         data=json.loads(sys.stdin.buffer.read().decode('utf-8-sig'))
         facts=data.get('facts',data)
         scope=platform_scope(a.platforms)
-        if a.command=='retest-plan':
+        if a.command=='plan-audit':
+            need(facts.get('mode','full')=='full','Аудит плана относится к полной приёмке.')
+            result=mdreport.plan_audit(facts,scope)
+            if not data.get('materials'):
+                result['ready']=False
+                result['gaps'].append('Для сверки передайте исходные материалы рядом с facts в materials.')
+            else:
+                actual=diagnostics.source_scan(data['materials'])
+                indexed={key:src for key,src in (facts.get('audit') or {}).get('inventory',{}).items()
+                         if 'count' in src}
+                if actual!=indexed:
+                    result['ready']=False
+                    result['gaps'].append('Изменились исходные материалы. Повторите source-scan и сверьте связи.')
+            if result['ready']:
+                result['review']=mdreport.intake_stamp(facts['audit'],facts['plan'])
+            result['reviewed']=len(result.pop('records'))
+        elif a.command=='retest-plan':
             if facts.get('kind')=='bug':
                 facts={'issues':[facts]}
             result=history.retest_plan(facts,scope)
@@ -228,7 +251,8 @@ def main(args=None):
                 result.update(deliver_handoffs(prepare_handoffs(facts,report,ios=False),report.get('task')))
         elif a.command=='preflight':
             import journal
-            report,trace=local_report(data,scope)
+            review={}
+            report,trace=local_report(data,scope,review_out=review)
             result=dict(decision=report['recap']['decision'],checks=len(report['checks']),
                         issues=len(report['issues']),observations=len(report['retests']),
                         failureLinks=mdreport.failure_summary(report))
@@ -236,7 +260,9 @@ def main(args=None):
                 result['journalPreview']=journal.summary(trace)
             result.update(handoff_previews(prepare_handoffs(facts,report)))
             if facts.get('plan'):
-                result['coverage']=mdreport.coverage(facts,scope)
+                result['coverage']=review
+            else:
+                result.update({k:review[k] for k in ('analogGaps','inputGaps','selfReview')})
         else:
             result=mdreport.coverage(facts,scope)
         print(inline(result))

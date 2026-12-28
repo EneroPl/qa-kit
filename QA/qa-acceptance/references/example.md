@@ -1,5 +1,7 @@
 # Пример фактов
 
+Для `inventory` использованы четыре исходных фрагмента из [сверки источников](plan-audit.md#первое-чтение). Значения `stamp` и `review` вычисляет клиент. Первый пример оставляет аудит открытым из-за недоступной истории и невозможности проверить отказ. Пример проверки при разработке показывает результат завершённой сверки.
+
 Полный учебный объект есть в `QA/examples/desktop.json`. Здесь пользователь согласился на дополнительный прогон на подключённом планшете с Android 16. Один и тот же баг проявился там и в эмуляторе Android 17. Вариант для iOS нужен только для передачи шагов. Запуск на iOS не подтверждён.
 
 ```json
@@ -9,8 +11,20 @@
              "preparation":"Создайте синий проект.","cleanup":"Удалите созданный тестовый проект."},
   "frontend":"demo 41", "backend":"demo API 2",
   "context": "При переименовании сохраняется исходный цвет.",
-  "plan":[{"id":"C1","platforms":["a17","a16"],"expected":"Цвет синий."}],
-  "checks": [{"id":"C1","name":"Сохранение цвета","actions":["Смените имя","Заново откройте проект"],"expected":"Цвет синий.","cells":{
+  "audit":{
+    "inventory":{"T":{"kind":"task","count":1,"stamp":"1c011540d0055e37"},"S1":{"kind":"docs","count":1,"stamp":"de5851c984ec1593"},"M":{"kind":"design","count":1,"stamp":"a6183da26e448fe1"},"E":{"kind":"environment","count":1,"stamp":"4ac5b83511c2ba6a","hints":{"1":["Редактор"]}}},
+    "links":{"T.1":"C1","S1.1":"C1","M.1":"C1","E.1":"C1"},
+    "access":{"Редактор":{"source":"E","state":"allowed","evidence":"В учебной сессии редактор может менять название."}},
+    "roleSources":{"E":["Редактор"]},
+    "roles":{"Редактор":{"source":"E","case":"C1"}},
+    "flows":{"Имя и цвет":{"source":"S1","role":"Редактор","case":"C1"}},
+    "context":{"Смена проекта":{"source":"S1","authority":"requirement","exclude":"Форма одного проекта без переключения."}},
+    "recovery":{"Отказ сохранения":{"source":"Учебный стенд","open":"Нет управления отказом."}},
+    "history":{"unavailable":"Учебный пример без подключения."},
+    "noTests":{"source":"Условия упражнения","authority":"user","exclude":"Заданы только ручные проверки."}
+  },
+  "plan":[{"id":"C1","source":"S1","role":"Редактор","precondition":"Проект синий","platforms":["a17","a16"],"expected":"Цвет синий."}],
+  "checks": [{"id":"C1","role":"Редактор","precondition":"Проект синий","name":"Сохранение цвета","actions":["Смените имя","Заново откройте проект"],"expected":"Цвет синий.","cells":{
     "a17":{"status":"fail","detail":"В эмуляторе после открытия цвет серый."},
     "a16":{"status":"fail","detail":"На физическом планшете при повторном открытии цвет серый."}
   }}],
@@ -18,6 +32,7 @@
     "first":{"platform":"a17","deviceType":"phone","model":"Pixel 7","environment":"develop"},
     "second":{"platform":"a16","deviceType":"tablet","environment":"develop"}
   },
+  "analogs":{"B1":{"source":"Форма проекта","open":"Другие места изменения проекта недоступны на учебном стенде."}},
   "issues": [{
     "id":"B1","criterion":"C1","title":"После смены имени пропадает выбранный цвет",
     "priority":"P2","severity":"Minor","environment":"Приложение Android на develop",
@@ -45,9 +60,24 @@
 ```json
 {
   "task":"901","featureDevelopment":true,"frontend":"demo 42","backend":"demo API 2",
-  "mode":"full","plan":[{"id":"C1","platforms":["pc"],"expected":"Цвет остаётся синим."}],
+  "mode":"full","release":"800",
+  "audit":{
+    "review":"1-688cdcaa0f1999f167b9ad6a",
+    "inventory":{"T":{"kind":"task","count":1,"stamp":"1c011540d0055e37"},"S1":{"kind":"docs","count":1,"stamp":"de5851c984ec1593"},"M":{"kind":"design","count":1,"stamp":"a6183da26e448fe1"},"E":{"kind":"environment","count":1,"stamp":"4ac5b83511c2ba6a","hints":{"1":["Редактор"]}}},
+    "links":{"T.1":"C1","S1.1":"C1","M.1":"C1","E.1":"C1"},
+    "access":{"Редактор":{"source":"E","state":"allowed","evidence":"В учебной сессии редактор может менять название."}},
+    "roleSources":{"E":["Редактор"]},
+    "roles":{"Редактор":{"source":"E","case":"C1"}},
+    "flows":{"Имя и цвет":{"source":"S1","role":"Редактор","case":"C1"}},
+    "context":{"Переход между проектами":{"source":"S1","authority":"requirement","exclude":"В форме открыт один проект, смены объекта нет."}},
+    "recovery":{"Повтор":{"source":"Условия учебной задачи","authority":"user","exclude":"Проверяется только успешный путь."}},
+    "history":{"task":"901","release":"800","branch":"","runs":0,"open":[]},
+    "noTests":{"source":"Учебный стенд","authority":"user","exclude":"Автотесты не входят в предоставленный пример."}
+  },
+  "plan":[{"id":"C1","source":"S1","role":"Редактор","precondition":"Проект синий","platforms":["pc"],"expected":"Цвет остаётся синим."}],
   "recap":{"note":"Исправление B1 проверено на ПК в сборке 42."},
-  "checks":[{"id":"C1","name":"Цвет после переименования","cells":{"pc":{"status":"pass","detail":"После повторного открытия цвет синий."}}}],
+  "analogs":{"B1":{"source":"Форма метки","component":"LabelEditor","handler":"rename","save":"Обновление цвета при переименовании","only":"Сверены поля метки и вызовы rename. В этой форме единственное поле имени."}},
+  "checks":[{"id":"C1","role":"Редактор","precondition":"Проект синий","name":"Цвет после переименования","cells":{"pc":{"status":"pass","detail":"После повторного открытия цвет синий."}}}],
   "issues":[{
     "id":"B1","criterion":"C1","title":"При переименовании сбрасывается цвет",
     "foundDuringDevelopment":true,"developmentFix":"В запросе переименования сохранили выбранный цвет.",

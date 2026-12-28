@@ -14,6 +14,170 @@ import sys
 from qa import ANDROID, ROOT, inline, need, platform_scope
 
 
+# Cues for a second reading, never a conclusion about permissions.
+SOURCE_KINDS={'task':'постановка','docs':'документация','design':'макеты','environment':'окружение'}
+ROLE_CUES={
+    'Ассистент':r'ассистент\w*|помощни[кц]\w*|assistants?',
+    'Владелец':r'владел(?:ец|ьц\w*|иц\w*)|owners?',
+    'Организатор':r'организатор\w*|organi[sz]ers?',
+    'Редактор':r'редактор(?:а|у|ом|е|ы|ов|ам|ами|ах)?|editors?',
+    'Наблюдатель':r'наблюдател\w*|зрител\w*|viewers?',
+    'Читатель':r'читател\w*|readers?',
+    'Гость':r'гост(?:ь|я|ем|ю|е|и|ей|ям|ями|ях)|guests?',
+    'Администратор':r'админ(?:истратор)?\w*|admins?|administrators?',
+    'Руководитель':r'руководител\w*|начальник\w*|босс\w*|managers?',
+    'Исполнитель':r'исполнител\w*|assignees?',
+    'Участник':r'участни[кц]\w*|participants?|members?',
+    'Делегирование':r'чуж\w*|делегир\w*|от имени|за другого|on behalf of|delegates?'
+}
+ROLE_PATTERNS={key:re.compile(r'\b(?:'+value+r')\b',re.I) for key,value in ROLE_CUES.items()}
+INPUT_CUES={
+    'typing':r'с клавиатур\w*|ручн\w+ ввод\w*|ввести вручную',
+    'arrows':r'стрелк\w*|степпер\w*',
+    'paste':r'встав\w* из буфера|ctrl\s*\+\s*v',
+    'clear':r'очист\w* пол\w*|стереть знач\w*',
+    'linked':r'через связанн\w+ пол\w*'
+}
+
+
+def source_scan(sources):
+    """Number all supplied statements, including those without known words. No raw excerpts in output."""
+    need(isinstance(sources,dict) and sources,'Передайте материалы по коротким ID.')
+    result={}
+    for key,src in sources.items():
+        need(isinstance(key,str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,39}',key)
+             and isinstance(src,dict) and set(src)=={'kind','text'} and isinstance(src['kind'],str)
+             and src['kind'] in SOURCE_KINDS and isinstance(src['text'],str) and src['text'].strip(),
+             'Для каждого источника нужны ID, kind и непустой text.')
+        # Keep numbered list markers with their text and do not split decimals.
+        parts=[]
+        for line in src['text'].splitlines():
+            line=re.sub(r'^\s*\d+[.)]\s+', '',line.strip())
+            parts.extend(s.strip() for s in re.split(r'(?<=[.!?;])\s+',line) if s.strip())
+        need(0<len(parts)<=10000,'Проверьте размер выбранного материала.')
+        hints={}
+        for index,part in enumerate(parts,1):
+            matches=[role for role,pattern in ROLE_PATTERNS.items() if pattern.search(part)]
+            if matches:
+                hints[str(index)]=matches
+        result[key]=dict(kind=src['kind'],count=len(parts),
+                         stamp=hashlib.sha256(inline(parts).encode()).hexdigest()[:16])
+        if hints:
+            result[key]['hints']=hints
+        for index,part in enumerate(parts,1):
+            methods=[via for via,pattern in INPUT_CUES.items() if re.search(pattern,part,re.I)]
+            if len(methods)>1 or methods and re.search(r'\b(?:пол[ея]|ввод\w*|ввест\w*|числ\w*)\b',part,re.I):
+                result[key].setdefault('methods',{})[str(index)]=methods
+    return result
+
+
+BINDING=r'[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*'
+SITE=r'[A-Za-z][A-Za-z0-9_-]{0,23}\.[1-9]\d{0,4}'
+
+
+def scan_stamp(scan):
+    raw=json.dumps({k:v for k,v in scan.items() if k!='stamp'},sort_keys=True,separators=(',',':'))
+    return hashlib.sha256(raw.encode()).hexdigest()[:20]
+
+
+def verify_scan(scan):
+    need(isinstance(scan,dict) and set(scan)=={'component','seed','sites','stamp','paths','reasons'}
+         and isinstance(scan['component'],str) and re.fullmatch(r'[a-z][a-z0-9]{0,60}',scan['component'])
+         and isinstance(scan['sites'],dict) and 1<=len(scan['sites'])<=300
+         and isinstance(scan['seed'],str) and scan['seed'] in scan['sites']
+         and all(isinstance(k,str) and re.fullmatch(SITE,k) and isinstance(v,str)
+                 and len(v)<=100 and re.fullmatch(BINDING,v) for k,v in scan['sites'].items())
+         and isinstance(scan['paths'],dict) and set(scan['paths'])<=set(scan['sites'])
+         and all(v==['typing','arrows'] for v in scan['paths'].values())
+         and isinstance(scan['reasons'],dict) and scan['reasons'].keys()==scan['sites'].keys()
+         and all(v in ('seed','component','handler','logic') for v in scan['reasons'].values())
+         and scan['stamp']==scan_stamp(scan),'Состав привязок изменён. Повторите analog-scan.')
+
+
+def shared_calls(files,models):
+    """Index direct calls on a field. These are review candidates, never proof of a defect."""
+    index={model:set() for model in models if model!='dynamic'}
+    tails={}
+    for model in index:
+        tails.setdefault(model.rsplit('.',1)[-1],set()).add(model)
+    call=re.compile(r'('+BINDING+r')\s*\(\s*('+BINDING+r')\s*(?=[,)])')
+    for text in files.values():
+        # Never evaluate a template or script. Ignore literals and comments in the script.
+        scripts=re.findall(r'<script\b[^>]*>(.*?)</script\s*>',text,re.I|re.S)
+        for script in scripts or [text]:
+            script=re.sub(r'''//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`''',
+                          ' ',script,flags=re.S)
+            for fn,arg in call.findall(script):
+                if fn in ('if','for','while','switch','watch','console.log','console.debug'):
+                    continue
+                candidates={arg} if arg in index else tails.get(arg.rsplit('.',1)[-1],set()) if '.' in arg else set()
+                if len(candidates)==1:
+                    index[next(iter(candidates))].add(fn)
+    return index
+
+
+def analog_scan(data):
+    """Find direct Vue bindings in the supplied feature, never read paths or execute source."""
+    from html.parser import HTMLParser
+    need(isinstance(data,dict) and set(data)=={'files','file','model'} and isinstance(data['files'],dict)
+         and isinstance(data['file'],str) and data['file'] in data['files']
+         and isinstance(data['model'],str) and re.fullmatch(BINDING,data['model']),
+         'Нужны files с текстами компонентов, file и model исходного поля.')
+    found=[]
+    class Reader(HTMLParser):
+        def handle_starttag(self,tag,attrs):
+            component=tag.replace('-','')
+            if not re.fullmatch(r'[a-z][a-z0-9]{0,60}',component):
+                return
+            handlers=set()
+            for attr,value in attrs:
+                if value and re.fullmatch(r'(?:@|v-on:)(?:change|input|blur|update:model-?value)',attr.split('.')[0]):
+                    match=re.match(r'('+BINDING+r')\s*(?:\(|$)',value.strip())
+                    if match:
+                        handlers.add(match[1])
+            stepper=component.endswith('stepper') or component=='input' and dict(attrs).get('type')=='number'
+            for attr,value in attrs:
+                if attr.split('.')[0] in ('v-model','v-model:modelvalue','v-model:model-value',
+                                           ':model-value',':modelvalue','v-bind:model-value','v-bind:modelvalue'):
+                    model=(value or '').strip()
+                    # An expression still needs review. Never echo its contents.
+                    if len(model)>100 or not re.fullmatch(BINDING,model):
+                        model='dynamic'
+                    found.append((key,component,model,handlers,stepper))
+    for key,text in sorted(data['files'].items()):
+        need(re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,23}',key) and isinstance(text,str) and text.strip(),
+             'Передайте непустые компоненты под короткими ID.')
+        reader=Reader()
+        reader.feed(text)
+        reader.close()
+    original=[row for row in found if row[0]==data['file'] and row[2]==data['model'] and row[2]!='dynamic']
+    need(len(original)==1,'Исходная привязка отсутствует или неоднозначна. Сверьте область поиска вручную.')
+    _,component,model,handlers,_=original[0]
+    calls=shared_calls(data['files'],{row[2] for row in found})
+    seed_calls=calls[model]
+    sites,paths,reasons={},{},{}
+    counts=Counter()
+    for row in found:
+        key,tag,model,callbacks,stepper=row
+        reason=('seed' if row is original[0] else 'component' if tag==component else
+                'handler' if callbacks & handlers else
+                'logic' if (callbacks|calls.get(model,set())) & (handlers|seed_calls) else None)
+        if not reason:
+            continue
+        counts[key]+=1
+        site=f'{key}.{counts[key]}'
+        sites[site]=model
+        reasons[site]=reason
+        if stepper:
+            paths[site]=['typing','arrows']
+        if row is original[0]:
+            seed=site
+    scan=dict(component=component,seed=seed,sites=sites,paths=paths,reasons=reasons)
+    scan['stamp']=scan_stamp(scan)
+    verify_scan(scan)
+    return scan
+
+
 def fix_diff(checkout,fix,tested,parent=None):
     """Compare local Git objects only. Ancestry is not evidence of a deployed fix."""
     from qa import Problem
@@ -288,8 +452,9 @@ def test_summary(doc, *, exit_code=None,expected=None):
         comparison.update(missingNames=sum((wanted-actual).values()),unexpectedNames=sum((actual-wanted).values()),
                           namesVerified=actual==wanted and bool(wanted))
         complete=complete and actual==wanted
-    return {**comparison,'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],'executed':executed,
-            'failed': doc['numFailedTests'], 'skipped': skipped, 'expected':expected,
+    return {**comparison,'suiteErrors':sum(f['failed']==0 for f in failures),
+            'total': doc['numTotalTests'], 'passed': doc['numPassedTests'],'executed':executed,
+            'failed': max(doc['numFailedTests'],executed-confirmed), 'skipped': skipped, 'expected':expected,
             'failedSuites':failed_suites,'firstFailures':failures[:5],'exitCode':exit_code,'complete':complete}
 
 

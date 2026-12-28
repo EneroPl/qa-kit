@@ -23,9 +23,11 @@ import history
 import journal as j
 import journal_io as api
 import mdreport as md
+import diagnostics
 
 RID='a'*32
 SOURCE=dict(id='S1',label='Календарь, пункт 4',revision='r2')
+INPUTS=[dict(id='T',label='Задание'),dict(id='E',label='Роли стенда'),dict(id='M',label='Макет')]
 UNIT=dict(case='C1',platform='pc')
 PC=dict(platform='pc',deviceType='desktop',browser='Firefox')
 REPORT='/api/reports/'+RID
@@ -44,9 +46,34 @@ def reject(fn,*args,**kwargs):
     raise AssertionError('Expected journal rejection')
 
 
-def example(mode='full',*,unit=UNIT):
-    log=j.start(mode,task=901,sources=[SOURCE])
-    j.record(log,'scope','Только ПК.',origin='user')
+def demo_audit(case='C1',role='Редактор',branch='',roles=None):
+    def outside(reason):
+        return dict(source='Условия упражнения',authority='user',exclude=reason)
+    roles=roles or {role:case}
+    inventory=diagnostics.source_scan(dict(T=dict(kind='task',text='Проверить действие по заданию.'),
+        S1=dict(kind='docs',text='Действие сохраняет данные.'),M=dict(kind='design',text='Форма открыта.'),
+        E=dict(kind='environment',text=', '.join(roles))))
+    ids=list(roles.values())
+    audit=dict(inventory=inventory,links={key+'.1':ids for key in inventory},
+                access={name:dict(source='E',state='allowed',evidence='Разрешение подтверждено на учебном стенде.') for name in roles},
+                roleSources={'S1':list(roles)},roles={name:dict(case=key,source='S1') for name,key in roles.items()},
+                flows={'Связанные функции':outside('Изолированная форма без зависимостей.')},
+                context={'Смена контекста':outside('Один объект в одном представлении.')},
+                recovery={'Повтор':outside('В упражнении нет записей на сервер.')},
+                history=dict(task='901',release='800',branch=branch,runs=0,open=[]),
+                noTests=outside('Только ручные проверки по условию упражнения.'))
+    return audit
+
+
+def example(mode='full',*,unit=UNIT,audit=None,expected='Время сохранено, форма закрыта.'):
+    if mode=='full' and audit is None:
+        audit=demo_audit(branch='develop')
+    if audit:
+        audit['review']=md.intake_stamp(audit,[dict(id='C1',source='S1',role='Редактор',platforms=['pc'],
+                                                  expected=expected)])
+    log=j.start(mode,task=901,sources=[SOURCE,*INPUTS] if audit else [SOURCE],audit=audit)
+    if not audit:
+        j.record(log,'scope','Только ПК.',origin='user')
     j.record(log,'plan','Время сохранено.',source='S1',effect='time',**unit)
     j.record(log,'plan','Форма закрыта.',source='S1',effect='dialog',phase='transition',**unit)
     j.record(log,'setup','Редактор. Проверены web-42 и api-12.',system=PC,**unit)
@@ -54,12 +81,16 @@ def example(mode='full',*,unit=UNIT):
     assert j.measure(log,lambda:True,effect='dialog',phase='transition',**unit)
     j.record(log,'observe','В карточке 11:00.',effect='time',status='pass',evidence='E1',**unit)
     j.record(log,'cleanup','Исходное время восстановлено.')
-    c=dict(id='C1',name='Перенос',expected='Время сохранено, форма закрыта.',
+    c=dict(id='C1',name='Перенос',expected=expected,
            actions=['Перенесите встречу.'],cells=dict(pc=dict(status='pass',detail='Форма не открывалась.')))
     facts=dict(mode=mode,task='901',title='Календарь',release='800',frontend='web-42',backend='api-12',
                branch='develop',checks=[c],handoff=False)
     if mode in ('full','regression'):
         facts['plan']=[dict(id='C1',platforms=['pc'],expected=c['expected'])]
+    if audit:
+        facts['audit']=audit
+        c['role']='Редактор'
+        facts['plan'][0].update(source='S1',role=c['role'])
     if 'bug' in unit:
         facts.update(issues=[dict(id='B1',title='Лишняя форма',criterion='C1',steps=['Перенести'],
                           expected='Формы нет.',actual='Открылась форма.',systems=[PC])],
@@ -81,7 +112,7 @@ def control():
     planned=example()
     spec=planned['facts']['plan'][0]
     spec.update(source='S1',effects=[dict(id='dialog',phase='transition',expected='Форма закрыта.')])
-    flow=planned['journal']=j.start('full',sources=[SOURCE],plan=[spec])
+    flow=planned['journal']=j.start('full',sources=[SOURCE,*INPUTS],plan=[spec],audit=planned['facts']['audit'])
     j.record(flow,'action','Перенос.',**UNIT)
     j.measure(flow,lambda:True,effect='dialog',phase='transition',**UNIT)
     j.measure(flow,lambda:True,effect='main',phase='final',**UNIT)
@@ -129,7 +160,7 @@ def control():
     assert prepare(independent)['complete']
     independent['journal']['events'].pop(5)
     reject(prepare,independent)
-    permitted=example()
+    permitted=example(expected='Форма открыта по запросу пользователя.')
     permitted['journal']['events'][2]['text']='Открылась предусмотренная форма.'
     permitted['facts']['checks'][0]['expected']='Форма открыта по запросу пользователя.'
     permitted['facts']['plan'][0]['expected']=permitted['facts']['checks'][0]['expected']
@@ -219,7 +250,10 @@ def calendar_case():
     inputs=example()
     facts=inputs['facts']
     facts.update(plan=[],checks=[],handoff={},iosHandoff={'host':'unknown'})
-    log=inputs['journal']=j.start('full',task='901',sources=[SOURCE])
+    facts['audit']=demo_audit('CAL',branch='develop')
+    facts['audit']['review']=md.intake_stamp(facts['audit'],[dict(id='CAL',source='S1',role='Редактор',
+        expected='Видно утро.',platforms=['pc','android','a17'])])
+    log=inputs['journal']=j.start('full',task='901',sources=[SOURCE,*INPUTS],audit=facts['audit'])
     j.record(log,'scope','Приёмка календаря.')
     j.record(log,'setup','Учебная сборка без изменения прокрутки.')
     secondary={}
@@ -231,8 +265,8 @@ def calendar_case():
         if status=='fail' and case!='CAL':
             secondary[case]=list(clients)
         cells={}
-        facts['plan'].append(dict(id=case,expected=expected,platforms=clients))
-        facts['checks'].append(dict(id=case,name='Вход '+case,expected=expected,
+        facts['plan'].append(dict(id=case,source='S1',role='Редактор',expected=expected,platforms=clients))
+        facts['checks'].append(dict(id=case,name='Вход '+case,role='Редактор',expected=expected,
                                     actions=['Открыть '+case],cells=cells))
         for p in clients:
             unit=dict(case=case,platform=p)
@@ -242,6 +276,8 @@ def calendar_case():
             j.record(log,'observe',detail,status=status,effect='main',**unit)
     j.record(log,'cleanup','Учебная сессия закрыта.')
     facts['context']='Исправление пока не включено в проверенную сборку.'
+    facts['analogs']={'B1':dict(component='Grid',source='S1',handler='open',save='Начальное время',
+        only='Проверены все виды сетки в CAL и связанных проверках. Других входов в расписание нет.')}
     facts['issues']=[dict(id='B1',criterion='CAL',relatedChecks=secondary,title='Сетка открывается ночью',
                           steps=['Открыть расписание'],expected='Видно утро.',actual='Показана ночь.',
                           systems=[PC,dict(platform='android',osVersion='15'),dict(platform='a17')])]
@@ -313,7 +349,7 @@ def failure_control():
     reject(md.publication,dict(broken,journal=False))
     # Metadata survives a Bot round trip. Updating one platform does not remove another.
     base=dict(report,id=RID,rid='800',task='901',items=[dict(report['issues'][0],kind='bug')])
-    fresh=dict(mode='supplement',checks=[dict(id='DAY',cells={'pc':dict(status='pass',detail='Видно утро.')})])
+    fresh=dict(mode='supplement',checks=[dict(id='DAY',role='Редактор',cells={'pc':dict(status='pass',detail='Видно утро.')})])
     merged,retained,_,_=history.combine([base],fresh,{})
     new=md.publication(merged,retained=retained,sources=[base])
     assert new['issues'][0]['relatedChecks']['DAY']==['android','a17']
@@ -409,7 +445,10 @@ def transition_control():
         expected='Заменён автоматический выбор.' if auto else 'Сохранены оба значения.'
         spec=dict(id='C1',source='S1',platforms=['pc'],precondition=start,expected=expected,
                   effects=[dict(id='first',phase='transition',expected=expected)])
-        log=j.start('full',task=901,sources=[SOURCE],plan=[spec])
+        spec['role']='Редактор'
+        audit=demo_audit()
+        audit['review']=md.intake_stamp(audit,[spec])
+        log=j.start('full',task=901,sources=[SOURCE,*INPUTS],plan=[spec],audit=audit)
         j.record(log,'setup','Значение A выбрано.',system=PC,**UNIT)
         j.record(log,'action','Добавили B один раз.',**UNIT)
         failed=not missing and selected!=want
@@ -425,7 +464,10 @@ def transition_control():
         status='fail' if failed or final!=want else 'unknown' if missing else 'pass'
         check=dict(id='C1',name='Первый выбор',precondition=start,expected=expected,
                    cells={'pc':dict(status=status,detail='После открытия видно '+','.join(sorted(final)))})
-        facts=dict(mode='full',task='901',frontend='demo',backend='api',plan=[spec],checks=[check])
+        if not missing:
+            check['cells']['pc']['first']='Сразу видно '+','.join(sorted(selected))
+        check['role']=spec['role']
+        facts=dict(mode='full',task='901',release='800',audit=audit,frontend='demo',backend='api',plan=[spec],checks=[check])
         if status=='fail':
             facts['issues']=[dict(id='B1',criterion='C1',title='Первый выбор удалён',
                                  actual='Сразу остаётся только B.',systems=[PC])]
@@ -503,6 +545,8 @@ def adjacent_control():
             j.record(log,'action',method+' — установить 4, сохранить, открыть.',system=PC,**unit)
             j.record(log,'observe',observed,effect='main',status=outcome,**unit)
         j.record(log,'cleanup','Настройки восстановлены.')
+        facts['analogs']={'B2':dict(component='Limit',source='S1',handler='change',save='Сохранение лимита',
+            only='В форме единственный лимит. Клавиатура и стрелки проверены отдельно.')}
         facts['issues'].append(dict(id='B2',criterion='K',title='Лимит не сохранён',
                                     steps=['Ввести 4 с клавиатуры и открыть повторно.'],
                                     expected=expected,actual='Вернулось 3.',systems=[PC]))
@@ -515,6 +559,7 @@ def adjacent_control():
         assert [row['bug'] for row in history.retest_plan(facts)['targets']]==['B1']
         good=deepcopy(data)
         good['facts']['issues'].pop()
+        good['facts'].pop('analogs')
         good['facts']['checks'][1]['cells']['pc'].update(status='pass',detail=expected)
         good['facts']['checks'][1]['adjacentTo'].pop('systemIndex')
         next(e for e in good['journal']['events'] if e.get('case')=='K' and e['kind']=='observe').update(
@@ -585,7 +630,17 @@ def requirement_control():
     editor=dict(id='TEXT',source='COPY',platforms=['pc'],role='Редактор',precondition='Окно открыто заранее.')
     def scenario(spec,outcome,*,late=True):
         plan=[first,guest,spec]
-        log=cli('start','full',data=dict(sources=sources,plan=plan[:2] if late else plan,task=901))
+        audit=demo_audit(roles={row['role']:row['id'] for row in plan})
+        del audit['inventory']['S1'],audit['links']['S1.1']
+        for source in sources:
+            audit['inventory'].update(diagnostics.source_scan({source['id']:dict(kind='docs',text=source['label'])}))
+            audit['links'][source['id']+'.1']=[row['id'] for row in plan if row['source']==source['id']] or ['TEXT']
+        audit['roleSources']={key:[row['role'] for row in plan if row['source']==key]
+                              for key in {row['source'] for row in plan}}
+        for row in plan:
+            audit['roles'][row['role']]['source']=row['source']
+        audit['review']=md.intake_stamp(audit,plan)
+        log=cli('start','full',data=dict(sources=[*sources,*INPUTS],plan=plan[:2] if late else plan,task=901,audit=audit))
         j.record(log,'scope','Доступ к документу.')
         j.record(log,'setup','Три независимые сессии.')
         checks=[]
@@ -603,8 +658,10 @@ def requirement_control():
             if row.get('precondition'):
                 checks[-1]['precondition']=row['precondition']
         j.record(log,'cleanup','Условия восстановлены.')
-        facts=dict(task='901',mode='full',plan=plan,checks=checks,frontend='demo',backend='api')
+        facts=dict(task='901',release='800',audit=audit,mode='full',plan=plan,checks=checks,frontend='demo',backend='api')
         if outcome=='fail':
+            facts['analogs']={'B1':dict(component='Share',source='S1',handler='copy',save='Обновление текста',
+                only='Проверены окна владельца и редактора. Других точек копирования в форме нет.')}
             facts['issues']=[dict(id='B1',title='Старая подсказка',criterion=spec['id'],systems=[PC],
                                   actual='Прежнее сообщение.',expected=spec['expected'],steps=['Скопировать ссылку.'])]
         elif outcome=='unknown':
@@ -747,6 +804,517 @@ def task_search(s,client,current):
     print('OK: task pagination, exact run and scope, ambiguity, release and task checks, read-only lookup')
 
 
+def overlay(defect=False):
+    """Isolated state machine. A delegated edit may lose its owner only after crossing a week."""
+    roles={'Организатор':'OWN','Ассистент':'MOVE'}
+    audit=demo_audit(branch='develop',roles=roles)
+    audit['access']['Организатор']['state']='own'
+    audit['access']['Ассистент'].update(state='delegated',evidence='Разрешён перенос в календаре организатора.')
+    audit['inventory']=diagnostics.source_scan(dict(
+        T=dict(kind='task',text='Перенос встречи на следующую неделю.'),
+        S1=dict(kind='docs',text='При наложении календарей адресат сохраняется. После отказа перенос можно повторить.'),
+        M=dict(kind='design',text='Две сетки совмещены.'),
+        E=dict(kind='environment',text='Организатор может перенести встречу. Ассистент может сделать это от имени организатора.')))
+    audit['links']={'T.1':['OWN','SINGLE','MOVE'],'M.1':'MOVE','S1.1':'MOVE','S1.2':'RETRY','E.1':'OWN','E.2':'MOVE'}
+    audit['aliases']={'Делегирование':dict(role='Ассистент',basis='Подтверждено право действовать от имени организатора.')}
+    delegate=dict(source='S1',case='MOVE',role='Ассистент')
+    audit.update(flows={'Наложение календарей':delegate},context={'Смена недели':delegate},
+                 recovery={'Отказ переноса':dict(delegate,case='RETRY')})
+    plan=[]
+    for case in ('OWN','SINGLE','MOVE','RETRY'):
+        spec=dict(id=case,source='S1',platforms=['pc'],role='Организатор' if case=='OWN' else 'Ассистент',
+                  precondition='Разрешён перенос. '+('Один календарь.' if case=='SINGLE' else 'Два календаря.'),
+                  expected='После чтения одна встреча во второй неделе у владельца.')
+        if case in ('MOVE','RETRY'):
+            retry=case=='RETRY'
+            spec['effects']=[dict(id='rollback' if retry else 'binding',phase='transition',
+                expected='Восстановлено прежнее время.' if retry else 'Встреча осталась у владельца.')]
+        plan.append(spec)
+    facts=dict(task='901',release='800',branch='develop',frontend='demo',backend='demo API',mode='full',
+               audit=audit,plan=plan,checks=[],issues=[],handoff=False)
+    assert md.plan_audit(facts)['ready']
+    audit['review']=md.intake_stamp(audit,plan)
+    log=j.start('full',task=901,sources=[SOURCE,*INPUTS],audit=audit,plan=plan)
+    for spec in plan:
+        case=spec['id']
+        unit=dict(case=case,platform='pc')
+        j.record(log,'setup',spec['precondition'],system=PC,**unit)
+        actor='owner' if case=='OWN' else 'delegate'
+        overlay=case!='SINGLE'
+        item={'owner':'owner','week':1}
+        # Only the owner of the original meeting is an acceptable target.
+        target=actor if defect and overlay else item['owner']
+        retry=case=='RETRY'
+        refused=retry or target!=item['owner']
+        j.record(log,'action','Перетащить на следующую неделю.',**unit)
+        if not refused:
+            item['week']=2
+        cell=dict(method='ui')
+        if spec.get('effects'):
+            effect=spec['effects'][0]['id']
+            if retry:
+                first_ok=item['week']==1
+                text='Откат на исходную неделю.' if first_ok else 'Остался перенос.'
+            else:
+                first_ok=target==item['owner']
+                text='Цель — календарь владельца.' if first_ok else 'Запрос ушёл для исполнителя.'
+            cell[effect]=text
+            j.record(log,'observe',text,effect=effect,phase='transition',status='pass' if first_ok else 'fail',**unit)
+            j.record(log,'action','Повторить в том же окне без перезагрузки.' if retry else 'Повторно прочитать.',**unit)
+            if retry and target==item['owner']:
+                item['week']=2
+        ok=item['week']==2
+        text='После чтения одна встреча во второй неделе.' if ok else 'Отказ. Встреча осталась в первой неделе.'
+        cell.update(status='pass' if ok else 'fail',detail=text)
+        j.record(log,'observe',text,effect='main',status=cell['status'],**unit)
+        facts['checks'].append(dict(id=case,name='Перенос '+case,precondition=spec['precondition'],
+                                    role=spec['role'],cells={'pc':cell}))
+    if defect:
+        facts['analogs']={'B1':dict(component='Calendar',source='S1',handler='move',save='Целевой календарь',
+            only='Все точки переноса формы и повторная попытка представлены в матрице.')}
+        facts['issues']=[dict(id='B1',title='Отказ при смене недели',criterion='MOVE',
+                              relatedChecks={'RETRY':['pc']},systems=[PC],actual='Нет переноса.')]
+    j.record(log,'cleanup','Упражнение завершено.')
+    return dict(facts=facts,journal=log)
+
+
+def intake_control():
+    """Try to slip omitted clauses, roles and disjoint controls through an otherwise green plan."""
+    good=overlay()['facts']
+    count=0
+    def gap(case,reason):
+        nonlocal count
+        result=md.plan_audit(case)
+        assert not result['ready'] and any(reason in g for g in result['gaps']),result
+        assert md.coverage(case)['verdict']=='other'
+        reject(md.publication,dict(case,verdict='ok'))
+        count+=1
+    for source,name in [('T','постановка'),('S1','документация'),('M','макеты'),('E','окружение')]:
+        case=deepcopy(good)
+        del case['audit']['inventory'][source]
+        gap(case,name)
+    for ref in good['audit']['links']:
+        case=deepcopy(good)
+        del case['audit']['links'][ref]
+        gap(case,ref)
+    case=deepcopy(good)
+    case['audit']['links']['S1.2']={'open':'Момент восстановления не определён.'}
+    gap(case,'восстановления')
+    case['audit']['links']['S1.2']={'exclude':'Обсуждение.'}
+    reject(md.plan_audit,case)
+    for state in ('unavailable','unknown'):
+        case=deepcopy(good)
+        case['audit']['access']['Ассистент']['state']=state
+        gap(case,'нет доступа')
+    unmentioned=deepcopy(good)
+    unmentioned['audit']['inventory'].update(diagnostics.source_scan({'E':dict(kind='environment',
+        text='Организатор и наблюдатель. Ассистент действует от имени организатора.')}))
+    gap(unmentioned,'Наблюдатель')
+    hidden=deepcopy(good)
+    hidden['audit']['inventory'].update(diagnostics.source_scan({'S1':dict(kind='docs',
+        text='Две доски. После отказа можно повторить. Поле цвета не очищается.')}))
+    gap(hidden,'S1.3')
+    changed=deepcopy(good)
+    changed['audit']['links']['E.1']='SINGLE'
+    gap(changed,'упомянутая роль')
+    # All original conditions are still listed, but overlay and pagination are exercised only as owner.
+    split=deepcopy(good)
+    split['plan'][0]['effects']=split['plan'][2]['effects']
+    split['checks'][0]['cells']['pc']['binding']='Выбран свой календарь.'
+    split['plan'].pop(2)
+    split['checks'].pop(2)
+    audit=split['audit']
+    audit['roles']['Ассистент']['case']='SINGLE'
+    for group in ('flows','context'):
+        for row in audit[group].values():
+            row.update(case='OWN',role='Организатор')
+    audit['links'].update({'T.1':['OWN','SINGLE'],'E.2':'SINGLE','S1.1':'OWN','M.1':'OWN'})
+    gap(split,'нет совместной проверки')
+    assert len(md.plan_audit(split)['gaps'])==1
+    audit['separate']={'Ассистент':dict(source='S1',exclude='Вряд ли нужно.')}
+    reject(md.plan_audit,split)
+    # An actual source may legitimately limit the action. A mention alone does not grant rights.
+    restricted=deepcopy(split)
+    restricted['audit'].pop('separate')
+    restricted['audit']['access']['Ассистент'].update(state='unknown')
+    gap(restricted,'неизвестны права')
+    # Independent product: a reader of a text editor is not automatically an editor.
+    doc=example()['facts']
+    doc['audit'].update(roleSources={'S1':['Читатель']},roles={'Читатель':dict(case='C1',source='S1')},
+        access={'Читатель':dict(source='E',state='denied',evidence='Матрица доступа разрешает только чтение.')},
+        flows={'Изменение текста':dict(source='S1',role='Читатель',case='C1')})
+    doc['audit']['inventory']=diagnostics.source_scan({
+        'T':dict(kind='task',text='Проверить текстовый редактор.'),
+        'S1':dict(kind='docs',text='Читателю разрешено только чтение.'),
+        'M':dict(kind='design',text='Кнопка изменения скрыта.'),
+        'E':dict(kind='environment',text='Читатель имеет доступ к тексту.')})
+    for row in (doc['plan'][0],doc['checks'][0]):
+        row.update(role='Читатель',precondition='Открыта статья.',expected='Изменение недоступно.')
+    doc['checks'][0].update(name='Права чтения',actions=['Открыть статью.'],
+                            cells={'pc':dict(status='pass',detail='Кнопки изменения нет, доступно чтение.')})
+    gap(doc,'Редактор')
+    doc['audit']['aliases']={'Редактор':dict(source='T',authority='evidence',exclude='Название поля ввода текста.')}
+    assert md.plan_audit(doc)['ready'] and md.coverage(doc)['verdict']=='other'
+    doc['audit']['review']=md.intake_stamp(doc['audit'],doc['plan'])
+    assert md.coverage(doc)['verdict']=='ok'
+    reject(md.publication,dict(facts=good,materials={'T':'not for delivery'}))
+    print(f'OK: {count} incomplete inputs rejected, separate controls, access and neutral role mentions')
+
+
+def audit_control():
+    good=overlay()
+    facts=good['facts']
+    for field,value in [('expected','Изменённое ожидание.'),('precondition','Открыт только собственный календарь.')]:
+        altered=deepcopy(good)
+        rows=altered['facts']
+        for group in ('plan','checks'):
+            next(c for c in rows[group] if c['id']=='MOVE')[field]=value
+        assert md.coverage(rows)['verdict']=='other'
+        reject(md.report,dict(rows,verdict='ok'))
+        rows['audit']['review']=md.intake_stamp(rows['audit'],rows['plan'])
+        reject(prepare,altered)
+    assert md.coverage(facts)['verdict']=='ok' and prepare(good)['complete']
+    probe=j.start('quick')
+    for result in (True,False):
+        j.measure(probe,lambda:result,effect='binding',phase='transition',confirmed='Тот же владелец.',**UNIT)
+        assert (probe['events'][-1]['text']=='Тот же владелец.')==result
+    report=md.publication(good)
+    assert 'audit' not in report and 'binding' not in report['checks'][2]['cells']['pc']
+    broken=overlay(True)
+    assert md.coverage(broken['facts'])['verdict']=='fix' and prepare(broken)['complete']
+    assert md.failure_summary(md.publication(broken))=={'MOVE/pc':['B1'],'RETRY/pc':['B1']}
+    missing=dict(facts,plan=facts['plan'][:1],checks=facts['checks'][:1])
+    assert not md.plan_audit(missing)['ready'] and md.coverage(missing)['verdict']=='other'
+    reject(md.publication,dict(missing,verdict='ok'))
+    forgotten=example()['facts']
+    forgotten['audit']['roleSources']['S1'].append('Наблюдатель')
+    assert not md.plan_audit(forgotten)['ready'] and md.coverage(forgotten)['verdict']=='other'
+    forgotten['audit']['roles']['Наблюдатель']=dict(source='S1',case='C1')
+    assert not md.plan_audit(forgotten)['ready']
+    forgotten['audit']['roles']['Наблюдатель']=dict(source='S1',authority='user',exclude='Только проверка редактора.')
+    assert md.plan_audit(forgotten)['ready']
+    for field in (*md.RISK_GROUPS,'roleSources','history','noTests','links','inventory','access'):
+        partial=deepcopy(facts)
+        del partial['audit'][field]
+        assert md.coverage(partial)['verdict']=='other'
+    changed=deepcopy(good)
+    changed['facts']['audit']['roles']['Ассистент']['case']='SINGLE'
+    reject(prepare,changed)
+    unaudited=deepcopy(good)
+    del unaudited['facts']['audit']
+    assert not prepare(unaudited)['complete']
+    skipped=deepcopy(facts)
+    skipped['audit']['recovery']={'Отказ':dict(source='S1',exclude='Не понадобится.')}
+    reject(md.plan_audit,skipped)
+    skipped['audit']['recovery']={'Отказ':dict(source='S1',open='Нет безопасного способа вызвать отказ.')}
+    assert not md.plan_audit(skipped)['ready'] and md.coverage(skipped)['verdict']=='other'
+    for field,index in (('binding',2),('rollback',3)):
+        absent=deepcopy(good)
+        del absent['facts']['checks'][index]['cells']['pc'][field]
+        assert md.coverage(absent['facts'])['verdict']=='other' and not prepare(absent)['complete']
+        absent=deepcopy(good)
+        absent['facts']['plan'][index]['effects']=[]
+        assert not md.plan_audit(absent['facts'])['ready']
+        changed=deepcopy(good)
+        changed['facts']['checks'][index]['cells']['pc']['detail']='Другой результат.'
+        reject(prepare,changed)
+    no_retry=deepcopy(good)
+    no_retry['journal']['events']=[e for e in no_retry['journal']['events']
+        if not (e['kind']=='action' and e['text'].startswith('Повторить'))]
+    reject(prepare,no_retry)
+    signal=dict(name='Смена недели при наложении',source='unit · 3',open='Сигнал требует проверки.')
+    suite=dict(id='unit',summary=dict(failed=1,failedSuites=1,complete=False),findings=[])
+    check=deepcopy(good)
+    audit=check['facts']['audit']
+    del audit['noTests']
+    audit['suites']=[suite]
+    reject(prepare,check)
+    suite['findings']=[signal]
+    assert not prepare(check)['complete'] and not md.publication(check)['issues']
+    assert md.coverage(check['facts'])['verdict']=='other'
+    suite['summary'].update(suiteErrors=1)
+    reject(prepare,check)
+    suite['summary'].update(suiteErrors=0,skipped=1)
+    reject(prepare,check)
+    suite['summary'].update(suiteErrors=1,skipped=0)
+    suite['findings'].append(signal)
+    reject(prepare,check)
+    suite['findings']=[dict(name=signal['name'],source='unit · 3',case='MOVE',basis='Проверен перенос ассистентом.'),
+                       dict(name='Запуск набора',source='Повтор в чистой среде',authority='evidence',
+                            exclude='Причина в недостающем модуле стенда, повтор собрал все тесты.')]
+    audit['suites'].append(dict(id='repeat',summary=dict(complete=True,exitCode=0,total=2,passed=2,executed=2)))
+    assert prepare(check)['complete'] and md.coverage(check['facts'])['verdict']=='ok'
+    for mode in ('quick','bug','regression'):
+        unit=UNIT if mode=='regression' else dict(UNIT,bug='B1',systemIndex=0)
+        focused=example(mode,unit=unit)
+        focused['facts']['audit']=dict(suites=[dict(id='unit',summary={'failed':1},findings=[signal])])
+        trace=prepare(focused)
+        assert not trace['complete'] and any(e.get('effect')=='riskOpen' for e in trace['events'])
+        assert {e['case'] for e in trace['events'] if 'case' in e}=={'C1'}
+        assert len(md.publication(focused)['issues'])==(0 if mode=='regression' else 1)
+        focused['facts']['audit']['roles']=audit['roles']
+        reject(prepare,focused)
+    print('OK: roles, overlap, target identity, rollback and retry, exclusion evidence and failed suites')
+
+
+def inherited_risks(server,client):
+    """Signals from old quick reports and current tests survive into a later full acceptance."""
+    args=('risks','901','--release','800','--branch','develop')
+    page=dict(task='901',runs=[],next=None)
+    server.pages={SEARCH:(200,page)}
+    start=len(server.calls)
+    def add(doc):
+        server.logs[doc['run']]=doc
+        page['runs'].insert(0,dict(report=RID,rid='800',tag='v3.34.0',
+             cases=[dict(id='C1',platforms=['pc'])],**{k:doc[k] for k in api.SUMMARY}))
+    server.meta=dict(id=RID,task='901',rid='800',tag='v3.34.0',branch='develop',
+                     context='Дважды не прошёл тест переноса на другой неделе. Удалили фикстуры.')
+    server.checks=[dict(id='C1',name='Перенос встречи')]
+    before=cli(*args)
+    assert before['runs']==0 and not before['open']
+    old=j.finish(prepare(example('quick')),RID)
+    old['skill']='3.0.4'
+    add(old)
+    assert not cli(*args[:-1],'canary')['runs']
+    assert not cli('risks','901','--release','801')['runs']
+    with patch.dict(server.meta,task='902'):
+        reject(cli,*args)
+    with patch.dict(server.meta,context='Не прошёл тест token=private'):
+        assert 'private' not in qa.inline(cli(*args))
+    snapshot=cli(*args)
+    assert len(snapshot['open'])==1 and 'другой неделе' in snapshot['open'][0]['name']
+    quick=example('quick')
+    quick['facts']['audit']=dict(suites=[dict(id='unit',summary={'failed':1},findings=[
+        dict(name='Делегирование',source='Тест 3',open='Вне быстрых шагов.')])])
+    add(j.finish(prepare(quick),RID))
+    reject(hub.send,client,example(),{},None)
+    snapshot=cli(*args)
+    assert snapshot['runs']==2 and len(snapshot['open'])==2
+    follow=example()
+    audit=follow['facts']['audit']
+    audit['history']=snapshot
+    assert not md.plan_audit(follow['facts'])['ready']
+    audit['prior']={r['id']:dict(source='S1',case='C1',basis='Проверен соответствующий путь.') for r in snapshot['open']}
+    assert md.plan_audit(follow['facts'])['ready']
+    for value in (dict(task='902'),dict(release='801'),dict(branch='canary')):
+        reject(api.verify_risks,snapshot,dict(follow['facts'],**value))
+    follow=example(audit=audit)
+    api.check_risks(client,follow['facts'])
+    closed=j.finish(prepare(follow),RID)
+    add(closed)
+    assert not cli(*args)['open']
+    reject(hub.send,client,follow,{},None)
+    assert all(verb=='GET' for verb,path in server.calls[start:])
+    print('OK: old and new quick runs, open risks, task, branch, release, privacy, stale history blocks POST')
+
+
+def challenge_inputs(good):
+    """Try to obtain a positive task decision for deliberately incomplete or contradictory evidence."""
+    denied=0
+    for attack in ('clean','field','erase-field','control','lose-close','overwrite','tamper','unmark',
+                   'drop-all','fake-na','just-mask','missing-label','no-probe','mask-input','changed-expectation',
+                   'spare-control','double-use','erase-identity','extra-effect','early-pass','hidden-contradiction',
+                   'rewrite-added','rewrite-both'):
+        data=deepcopy(good)
+        f=data['facts']
+        rev=f['analogs']['B1']
+        c=f['checks'][1]
+        p=f['plan'][1]
+        cell=c['cells']['pc']
+        probe=cell['probe']
+        log=data['journal']['events']
+        if attack=='field': probe['target']='rules.small'
+        if attack=='erase-field':
+            del rev['scan']['sites']['Form.2']
+        if attack=='control':
+            del rev['controlVia'],rev['targets']['Form.2']['controlCase']
+        if attack=='lose-close': del probe['stages']['close']
+        if attack=='overwrite': probe['stages']['input']='6'
+        if attack=='tamper': p['input']['want']='6'
+        if attack=='unmark': log[:]=[e for e in log if e.get('effect')!='analogScan']
+        if attack=='drop-all':
+            del rev['scan'],rev['targets']
+            rev.update(component='Stepper',only='Видно одно поле.')
+            del f['plan'][1:3],f['checks'][1:3]
+            log[:]=[e for e in log if e.get('case') not in ('C2','C3')]
+        if attack=='fake-na':
+            p['na']={'pc':'вне теста'}
+            cell.update(status='na')
+        if attack=='just-mask':cell['detail']='Осталось 4.'
+        if attack=='missing-label': c['actions']=[]
+        if attack=='no-probe': del cell['probe']
+        if attack=='mask-input':
+            probe['stages']['input']='4'
+            p['input']['expect']={'input':'4'}
+        if attack=='changed-expectation': p['expected']='Совершенно другое ожидание.'
+        if attack=='rewrite-added':
+            c['expected']=p['expected']='Совершенно другое ожидание.'
+        if attack=='rewrite-both':
+            for collection in ('checks','plan'):
+                for row in f[collection][1:3]:
+                    row['precondition']='Лимит 9.'
+        if attack=='spare-control':
+            p['precondition']=c['precondition']='Лимит 9.'
+        if attack=='double-use':
+            rev['targets']['Form.2']['controlCase']='C4'
+        if attack=='erase-identity':
+            del cell['probe'],p['input']
+        if attack=='extra-effect':
+            p['effects']=[dict(id='hidden',expected='Сохранено',phase='transition')]
+        if attack=='early-pass': probe['stages'].pop('reload')
+        if attack=='hidden-contradiction':
+            probe['stages'].update(request='3',response='409')
+        try:
+            report=md.publication(data)
+            j.prepare(data,report)
+            accepted=report['recap']['decision'].startswith('Задача принята.')
+        except qa.Problem:
+            accepted=False
+        assert accepted==(attack=='clean'),attack
+        denied+=not accepted
+    assert denied==22
+    print(f'OK: {denied} invalid submissions stopped or left open, complete control accepted')
+
+
+def analog_control():
+    """Start with a single known field. Discover the conditional sibling, then drive both input paths."""
+    probe=dict(file='Form',model='rules.small',files={
+        'Form':'<Stepper v-model="rules.small"/><section v-if="advanced"><stepper v-model="rules.large"/></section>'})
+    scan=diagnostics.analog_scan(probe)
+    other,=[key for key in scan['sites'] if key!=scan['seed']]
+    assert scan['sites'][other]=='rules.large'
+    expected='После открытия осталось 5.'
+    def spec(key):
+        target='rules.small' if key in ('C1','C4') else 'rules.large'
+        via='typing' if key in ('C1','C2') else 'arrows'
+        return dict(id=key,role='Редактор',source='S1',precondition='Лимит 3.',platforms=['pc'],
+                    input=dict(target=target,via=via,kind='stepper',flow='remote',want='5'),
+                    expected=expected,basis='Оба лимита редактора сохраняются после закрытия.')
+    def scenario(fixed=False):
+        audit=demo_audit()
+        audit['review']=md.intake_stamp(audit,[spec('C1')])
+        log=j.start('full',task=901,sources=[SOURCE,*INPUTS],plan=[spec('C1')],audit=audit)
+        facts=dict(task='901',mode='full',release='800',frontend='web',backend='api',audit=audit,
+                   plan=[spec('C1')],checks=[],issues=[dict(id='B1',title='Число сбрасывается',criterion='C1',
+                   systems=[PC],steps=['Ввести 5, закрыть и открыть.'],expected=expected,actual='Осталось 3.')])
+        review=dict(source='S1',handler='изменение значения',save='Проверка числа до записи',scan=scan,
+                    via='typing',controlVia='arrows')
+        facts['analogs']={'B1':review}
+        def run(key,buggy,attempt=1):
+            ref=dict(case=key,platform='pc',attempt=attempt)
+            target='rules.small' if key in ('C1','C4') else 'rules.large'
+            typing=key in ('C1','C2')
+            action='Ввести 5' if typing else 'Стрелками до 5'
+            probe=dict(target=target,via='typing' if typing else 'arrows')
+            j.record(log,'setup','Лимит 3.',system=PC,**ref)
+            j.record(log,'action',action,probe=probe,**ref)
+            value='5' if typing else 5
+            saved=3 if buggy and type(value)!=int else int(value)
+            j.record(log,'action','Открыть снова',**ref)
+            detail=f'После открытия осталось {saved}.'
+            status='pass' if saved==5 else 'fail'
+            probe['stages']=dict(before='3',input='5',blur='5',close=str(saved),read=str(saved),reload=str(saved))
+            if saved==5:
+                probe['stages'].update(request='5',response='ok')
+            j.record(log,'observe',detail,effect='main',status=status,probe=probe,**ref)
+            check=dict(id=key,name='Лимит '+key,role='Редактор',precondition='Лимит 3.',expected=expected,
+                       actions=[action,'Открыть снова'],cells=dict(pc=dict(status=status,detail=detail,method='ui',probe=probe)))
+            if attempt>1:
+                facts['checks'][0]=check
+            else:
+                facts['checks'].append(check)
+        run('C1',True)
+        log=cli('append',data=dict(journal=log,analogs={'B1':review}))
+        if fixed:
+            j.record(log,'change','Исправлена обработка числа.',**UNIT)
+            run('C1',False,2)
+            facts['retests']=[dict(bug='B1',platform='pc',system=PC,status='Исправлен',build='42',
+                note=expected,conditionMet=True,expectedMet=True)]
+        else:
+            facts['issues'][0]['relatedChecks']={'C2':['pc']}
+        review['targets']={other:dict(case='C2',controlCase='C3')}
+        facts['plan'].extend([spec('C2'),spec('C3'),spec('C4')])
+        j.add_plan(log,facts['plan'][1:])
+        run('C2',not fixed)
+        run('C3',not fixed)
+        run('C4',not fixed)
+        j.record(log,'cleanup','Лимиты восстановлены.')
+        return dict(facts=facts,journal=log)
+    broken=scenario()
+    report=md.publication(broken)
+    assert md.failure_summary(report)=={'C1/pc':['B1'],'C2/pc':['B1']}
+    assert 'rules.large' not in qa.inline(report) and 'analogs' not in qa.inline(report)
+    assert prepare(broken)['complete'] and md.coverage(broken['facts'])['verdict']=='fix'
+    del broken['facts']['issues'][0]['relatedChecks']
+    reject(md.publication,broken)
+    good=scenario(True)
+    challenge_inputs(good)
+    trace=prepare(good)
+    assert trace['complete'] and md.coverage(good['facts'])['verdict']=='ok'
+    assert len([e for e in trace['events'] if e.get('effect')=='riskBasis' and other in e['text']])==2
+    supplement=deepcopy(good)
+    current=supplement['facts']
+    current.update(mode='supplement',issues=[],retests=[],checks=current['checks'][1:2],plan=current['plan'][1:2])
+    current.pop('audit')
+    log=supplement['journal']
+    log.update(mode='supplement',events=[e for e in log['events'] if e.get('case') not in ('C1','C3','C4')
+                                        and e.get('effect')!='planAudit'])
+    followup=j.prepare(supplement,md.publication(good),base=RID)
+    assert followup['complete'] and not any(e.get('case') in ('C1','C3') for e in followup['events'])
+    log['events']=[e for e in log['events'] if e.get('effect')!='analogScan']
+    reject(j.prepare,supplement,md.publication(good),base=RID)
+    for kind in ('missing','unmapped','control','mock','client','action','finish','role','blocked','manual','open',
+                 'value','limit','orphan'):
+        data=deepcopy(good)
+        facts=data['facts']
+        review=facts['analogs']['B1']
+        check=facts['checks'][1]
+        if kind=='missing': del facts['analogs']
+        if kind=='unmapped': del review['targets']
+        if kind=='control': del review['targets'][other]['controlCase']
+        if kind=='mock': check['cells']['pc']['method']='component'
+        if kind=='client': check['cells']={'mobile':check['cells']['pc']}
+        if kind=='action': check['cells']['pc']['probe']['via']='arrows'
+        if kind=='finish': check['cells']['pc']['probe']['stages'].pop('read')
+        if kind=='role': check['role']='Гость'
+        if kind=='blocked': check['cells']['pc']['status']='blocked'
+        if kind=='manual': review['extra']={'Max':'Третье поле из схемы'}
+        if kind=='open': review['targets'][other]={'open':'Нет доступа.'}
+        if kind=='value': check['cells']['pc']['probe']['stages']['input']='50'
+        if kind=='limit': review['limit']='Часть настроек недоступна.'
+        if kind=='orphan': facts['analogs']['B3']=deepcopy(review)
+        coverage=md.coverage(facts)
+        assert coverage['verdict']=='other' and (coverage['analogGaps'] or coverage['inputGaps']),kind
+        reject(md.report,dict(facts,verdict='ok'))
+        if kind in ('missing','unmapped','control','open'):
+            assert 'rules.large' not in qa.inline(md.publication(data))
+            partial=prepare(data)
+            assert not partial['complete'] and any(e.get('effect')=='riskOpen' for e in partial['events'])
+    for kind in ('tamper','reuse','only','exclude','mark','late','source','detail','action','device'):
+        data=deepcopy(good)
+        rev=data['facts']['analogs']['B1']
+        events=data['journal']['events']
+        if kind=='tamper': del rev['scan']['sites'][other]
+        if kind=='reuse': rev['targets'][other]['case']='C1'
+        if kind=='only': rev['only']='Полей нет.'
+        if kind=='exclude': rev['targets'][other]={'exclude':'Вне задачи.'}
+        if kind in ('mark','late'):
+            mark=next(e for e in events if e.get('effect')=='analogScan')
+            events.remove(mark)
+            if kind=='late':
+                events.append(dict(mark,at=j.now()))
+        if kind=='source': rev['save']='Другая логика.'
+        if kind=='device':
+            next(e for e in events if e.get('case')=='C2' and 'system' in e)['system']['browser']='Chrome'
+        if kind=='detail': data['facts']['checks'][1]['cells']['pc']['detail']='Сохранено 6.'
+        if kind=='action': next(e for e in events if e.get('case')=='C2' and e['kind']=='action').pop('evidence')
+        reject(prepare,data)
+    facts=deepcopy(good['facts'])
+    facts['analogs']['B1']['targets'][other]=dict(exclude='Пользователь исключил расширенные настройки.',authority='user')
+    assert not md.coverage(facts)['analogGaps']
+    print('OK: discovered sibling, separate controls, persisted value, fail links, journal order and unresolved risks')
+
+
 def integration(server,folder):
     root=Path(folder)
     client=hub.Client(server.url)
@@ -761,6 +1329,7 @@ def integration(server,folder):
     reject(hub.send,client,bad,{},None)
     reject(hub.send,client,data,{},None,approved=False)
     assert not server.calls
+    server.pages={SEARCH:(200,dict(task='901',runs=[],next=None))}
     assert cli('start','bug')['mode']=='bug'
     assert cli('append',data={'journal':data['journal'],'events':[dict(kind='scope',text='Только ПК.')]})['events']
     server.lose=True
@@ -779,6 +1348,8 @@ def integration(server,folder):
     assert cli(*reviewArgs,'--approve',data=REVIEW)['id']==REVIEW['id']
     assert server.logs[current]==old
     task_search(server,client,current)
+    inherited_risks(server,client)
+    server.pages={SEARCH:(200,dict(task='901',runs=[],next=None))}
     assert not list(root.iterdir())
     server.lose=False
     assert api.store(client,RID,current,old)['run']==current
@@ -803,11 +1374,11 @@ def integration(server,folder):
     server.hide=server.lose=False
     count=len(server.calls)
     assert 'journal' not in hub.send(client,dict(data,journal=False),{},None)
-    assert len(server.calls)==count+2
+    assert len(server.calls)==count+3
     trace=prepare(data)
     for saved in (False,None):
         assert not api.deliver(client,trace,dict(saved=saved))['saved']
-    assert len(server.calls)==count+2
+    assert len(server.calls)==count+3
     assert not list(root.iterdir())
     reject(client.request,'GET',BASE+'/../secret')
     reject(client.request,'POST',BASE+'/'+current)
@@ -841,6 +1412,9 @@ def integration(server,folder):
 
 
 if __name__=='__main__':
+    analog_control()
+    intake_control()
+    audit_control()
     control()
     failure_control()
     requirement_control()

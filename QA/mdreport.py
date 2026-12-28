@@ -283,6 +283,713 @@ def failure_summary(report):
     return {case+'/'+p:sorted(ids) for (case,p),ids in failure_links(report).items()}
 
 
+# Keep the independent inventory outside checks. A matrix can be complete for a bad plan.
+RISK_GROUPS={'roles':'роли','flows':'связанные сценарии','context':'контекст операции','recovery':'восстановление'}
+BOUNDARY={'context':'binding','recovery':'rollback'}
+INTAKE={'roleSources','inventory','links','access','aliases','separate'}
+
+
+def audit_text(value):
+    import journal
+    need(has_text(value) and len(value)<=250 and '\n' not in value and '\r' not in value,
+         'Для риска нужны короткое основание и источник без личных данных (до 250 символов).')
+    return journal.safe(value.strip())
+
+
+def test_findings(suites):
+    """Account for every failed test, including errors before collection and incomplete runs."""
+    need(isinstance(suites,list),'Передайте список сводок автотестов.')
+    seen=set()
+    for suite in suites:
+        need(isinstance(suite,dict) and isinstance(suite.get('summary'),dict),
+             'Для запуска нужны id и summary.')
+        key=suite.get('id')
+        need(isinstance(key,str) and re.fullmatch(KEY,key) and key not in seen,'Проверьте ID запусков.')
+        seen.add(key)
+        summary=suite['summary']
+        numbers=('failed','failedSuites','suiteErrors','skipped','total','passed','executed',
+                 'missingNames','unexpectedNames')
+        need(all(type(summary.get(n,0)) is int and summary.get(n,0)>=0 for n in numbers),
+             'Нужны фактические счётчики автотестов.')
+        failed=summary.get('failed',0)
+        clean=(summary.get('complete') is True and summary.get('exitCode')==0 and
+               summary.get('total',0)>0 and summary.get('passed')==summary.get('total')==summary.get('executed')
+               and not any(summary.get(n) for n in ('failed','failedSuites','skipped','firstFailures',
+                                                      'missingNames','unexpectedNames')))
+        failures=rows(summary,'firstFailures')
+        need(all(type(f.get('failed')) is int and f['failed']>=0 for f in failures),
+             'Проверьте сведения о падениях автотестов.')
+        failed=max(failed,sum(f['failed'] for f in failures))
+        errors=max(summary.get('suiteErrors',0),sum(f['failed']==0 for f in failures))
+        missing=bool(summary.get('skipped') or summary.get('missingNames') or summary.get('unexpectedNames'))
+        minimum=0 if clean and not errors else max(1,max(summary.get('failedSuites',0),failed+errors)+int(missing))
+        entries=rows(suite,'findings')
+        need(len(entries)>=minimum and (minimum or not entries),
+             key+' — разберите каждый сбой или пробел запуска. Нужны findings, минимум '+str(minimum)+'.')
+        need(len({audit_text(e.get('name')) for e in entries})==len(entries),
+             key+' — различайте падения по имени теста и индексу.')
+        for n,entry in enumerate(entries,1):
+            yield key+'.'+str(n),entry
+
+
+def source_audit(audit,plan,actors,assess,issues):
+    """Compare the independent input index, the environment and the effective scenario list."""
+    import diagnostics as diag
+    inputs=audit.get('inventory',{})
+    links=audit.get('links',{})
+    access=audit.get('access',{})
+    aliases=audit.get('aliases',{})
+    need(all(isinstance(x,dict) for x in (inputs,links,access,aliases)),
+         'Сверьте inventory, links, access и aliases.')
+    kinds=set()
+    refs=set()
+    environments=set()
+    signals=set()
+    assignments=[]
+    linked_task=False
+    need(isinstance(audit.get('separate',{}),dict),'Укажите решения по пересечениям по именам ролей.')
+    covered=set()
+    for source,src in inputs.items():
+        need(isinstance(source,str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,39}',source)
+             and isinstance(src,dict) and isinstance(src.get('kind'),str)
+             and src['kind'] in diag.SOURCE_KINDS,'Проверьте ID и тип источника.')
+        kind=src['kind']
+        kinds.add(kind)
+        if 'open' in src or 'exclude' in src:
+            need(set(src)<={'kind','open','exclude','authority'} and
+                 ('exclude' not in src or kind in ('docs','design')),
+                 'Нельзя исключить постановку или проверку окружения.')
+            assess('source',diag.SOURCE_KINDS[kind],dict(source=source,**{k:v for k,v in src.items() if k!='kind'}))
+            continue
+        count=src.get('count')
+        hints=src.get('hints',{})
+        methods=src.get('methods',{})
+        need(set(src)<={'kind','count','hints','stamp','methods'} and type(count) is int and 0<count<=10000
+             and isinstance(methods,dict) and all(isinstance(v,list) and all(m in diag.INPUT_CUES for m in v)
+                                                   for v in methods.values())
+             and isinstance(src.get('stamp'),str) and re.fullmatch('[a-f0-9]{16}',src['stamp'])
+             and isinstance(hints,dict) and all(isinstance(k,str) and re.fullmatch(r'[1-9][0-9]{0,3}|10000',k)
+             and int(k)<=count for k in hints),'Пересоберите индекс материалов через source-scan.')
+        if kind=='environment':
+            environments.add(source)
+        for n in range(1,count+1):
+            ref=source+'.'+str(n)
+            refs.add(ref)
+            names=hints.get(str(n),[])
+            need(isinstance(names,list) and all(isinstance(name,str) and name in diag.ROLE_CUES for name in names),
+                 'Сверьте роли из source-scan.')
+            signals.update(names)
+            if ref not in links:
+                issues.append(ref+' — нет решения по пункту источника')
+                continue
+            value=links[ref]
+            if isinstance(value,dict):
+                need(set(value)<={'open','exclude','authority'},'Укажите ID сценариев либо причину по '+ref+'.')
+                assess('source',ref,dict(value,source=source))
+                continue
+            cases=[value] if isinstance(value,str) else value
+            need(isinstance(cases,list) and cases and all(isinstance(c,str) and re.fullmatch(KEY,c) for c in cases)
+                 and len(set(cases))==len(cases),'Проверьте сценарии по '+ref+'.')
+            linked_task |= kind=='task'
+            if str(n) in methods:
+                paths=set()
+                for case in cases:
+                    cfg=plan.get(case,{}).get('input',{})
+                    if isinstance(cfg,dict):
+                        paths.add(cfg.get('via'))
+                        paths.update(cfg.get('omit',{}))
+                for via in methods[str(n)]:
+                    if via not in paths:
+                        issues.append(ref+' — сверьте способ ввода '+via+' с планом')
+            if names:
+                assignments.append((ref,names,cases))
+            for case in cases:
+                assess('source',ref,dict(case=case,source=source))
+                covered.add(case)
+    for kind,label in diag.SOURCE_KINDS.items():
+        if kind not in kinds:
+            issues.append('не рассмотрен источник — '+label)
+    if set(links)-refs:
+        issues.append('есть связи с отсутствующими пунктами, сверьте источники')
+    if not linked_task:
+        issues.append('основная задача не связана ни с одним сценарием')
+    for case,spec in plan.items():
+        if not isinstance(spec.get('source'),str) or 'count' not in inputs.get(spec.get('source'),{}):
+            issues.append(case+' — источник отсутствует в перечне')
+    if set(audit.get('roleSources',{}))-set(inputs):
+        issues.append('у роли нет исходного материала')
+    roles=audit.get('roles',{})
+    resolved={name:name for name in actors}
+    for name in sorted(signals-actors):
+        alias=aliases.get(name)
+        if alias is None:
+            issues.append('разберите упоминание в материалах — '+name)
+        elif isinstance(alias,dict) and set(alias)=={'role','basis'}:
+            need(isinstance(alias['role'],str) and audit_text(alias['basis']),
+                 'Подтвердите соответствие названий роли.')
+            if alias['role'] not in actors:
+                issues.append(name+' — соответствующая роль отсутствует в материалах')
+            else:
+                resolved[name]=alias['role']
+        else:
+            need(isinstance(alias,dict) and set(alias)<={'source','exclude','authority','open'},
+                 'Проверьте основание для упоминания '+name+'.')
+            assess('source',name,alias)
+    if set(aliases)-(signals-actors):
+        issues.append('сверьте лишние уточнения по ролям')
+    for ref,names,cases in assignments:
+        active={resolved[name] for name in names if name in resolved
+                and 'case' in roles.get(resolved[name],{})}
+        if active and not any(plan.get(case,{}).get('role') in active for case in cases):
+            issues.append(ref+' — упомянутая роль не проверяется в связанных сценариях')
+    for role in sorted(set(access)-actors):
+        issues.append('роль окружения отсутствует в исходном списке — '+audit_text(role))
+    for role in sorted(actors):
+        decision=roles.get(role,{})
+        proof=access.get(role)
+        if 'exclude' in decision and not proof:
+            continue
+        if not proof:
+            issues.append(role+' — не проверены права в окружении')
+            continue
+        need(isinstance(proof,dict) and set(proof)=={'state','source','evidence'}
+             and proof['state'] in ('own','delegated','allowed','denied','unavailable','unknown')
+             and isinstance(proof['source'],str) and audit_text(proof['evidence']),
+             'Для роли укажите состояние доступа, источник и подтверждение.')
+        if 'exclude' in decision and decision.get('authority') in ('user','requirement'):
+            continue
+        if proof['source'] not in environments:
+            issues.append(role+' — нет подтверждения из окружения')
+        if proof['state'] in ('unavailable','unknown'):
+            issues.append(role+' — нет доступа к проверке или неизвестны права')
+        if resolved.get('Делегирование')==role and proof['state'] not in ('delegated','denied'):
+            issues.append(role+' — сверьте право действовать от чужого имени')
+        if 'case' not in decision:
+            continue
+        if decision['case'] not in covered:
+            issues.append(role+' — основной сценарий роли не связан с материалами')
+        if proof['state']=='delegated':
+            # Separately testing a delegate and a context switch misses their interaction.
+            groups=[{v['case'] for v in audit.get(key,{}).values() if 'case' in v}
+                    for key in ('flows','context')]
+            required=[g for g in groups if g]
+            if required and not any(c in covered and plan.get(c,{}).get('role')==role
+                                    for c in set.intersection(*required)):
+                exception=audit.get('separate',{}).get(role)
+                if exception is None:
+                    issues.append(role+' — нет совместной проверки делегирования и связанных условий')
+                else:
+                    need(isinstance(exception,dict) and set(exception)<={'source','exclude','authority','open'},
+                         'Обоснуйте раздельную проверку для '+role+'.')
+                    assess('source',role,exception)
+
+
+def intake_stamp(audit,plan):
+    """Bind the reviewed source mapping and baseline. Later discoveries may be appended."""
+    import hashlib
+    import json
+    data={k:v for k,v in audit.items() if k in INTAKE or k in RISK_GROUPS}
+    data['plan']=[{k:row[k] for k in ('id','source','role','precondition','expected','effects','platforms',
+                                        'risk','input','na','basis','actions') if row.get(k)} for row in plan]
+    digest=hashlib.sha256(json.dumps(data,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+    return str(len(plan))+'-'+digest[:24]
+
+
+def reviewed(audit,plan):
+    marker=audit.get('review')
+    if not isinstance(marker,str) or not re.fullmatch('[1-9][0-9]{0,2}-[a-f0-9]{24}',marker):
+        return False
+    size=int(marker.split('-')[0])
+    return size<=len(plan) and marker==intake_stamp(audit,plan[:size])
+
+
+def plan_audit(facts,platforms=None,*,final=False):
+    """No network or files. Return actionable gaps separately from confirmed product failures."""
+    mode=facts.get('mode','full')
+    full=mode=='full'
+    audit=facts.get('audit')
+    issues=[]
+    records=[]
+    if audit is None:
+        return dict(ready=not full,gaps=['нет аудита плана'] if full else [],records=[])
+    need(isinstance(audit,dict) and set(audit)<=set(RISK_GROUPS)|INTAKE|{'review','history','prior','suites','noTests'},
+         'Проверьте разделы audit.')
+    plan=history.keyed(rows(facts,'plan'),'плана')
+    current=history.keyed(rows(facts,'checks'),'проверок') if final else {}
+    allowed=platforms or list(qa.PLATFORMS)
+    selected=facts.get('platforms') or allowed
+    need(set(selected)<=set(allowed),'Сверьте платформы аудита.')
+    if full:
+        if not plan:
+            issues.append('нет плана')
+        for case,spec in plan.items():
+            targets=spec.get('platforms',facts.get('platforms') or platforms or [])
+            need(isinstance(targets,list) and len(set(targets))==len(targets) and set(targets)<=set(selected),
+                 'Проверьте список клиентов '+case)
+            excluded=spec.get('na',{})
+            need(isinstance(excluded,dict) and set(excluded)<=set(targets)
+                 and all(has_text(reason) for reason in excluded.values()),'Обоснуйте неприменимость '+case)
+            if not targets or not has_text(spec.get('expected')):
+                issues.append(case+' — нет клиента или ожидания')
+            if not has_text(spec.get('role')) or not has_text(spec.get('source')):
+                issues.append(case+' — укажите роль и источник')
+        for p in sorted(set(facts.get('platforms') or platforms or [])):
+            if not any(p in spec.get('platforms',selected) for spec in plan.values()):
+                issues.append(p+' вне плана')
+    else:
+        need(not set(audit)&(set(RISK_GROUPS)|INTAKE|{'review','prior','history'}),
+             'Не расширяйте охват точечной проверки или регресса. Передайте только сигналы автотестов.')
+
+    def assess(group,name,item,identity=None):
+        name=audit_text(name)
+        need(isinstance(item,dict) and set(item)<={'name','source','case','role','open','exclude','basis','authority'}
+             and sum(k in item for k in ('case','open','exclude'))==1,
+             name+' — укажите ровно одно решение case, open или exclude.')
+        source=audit_text(item.get('source'))
+        label={**RISK_GROUPS,'source':'источник','test':'автотест','prior':'прежний риск'}[group]+' · '+name
+        record=dict(group=group,name=name,source=source,state='open')
+        if identity:
+            record['id']=identity
+        records.append(record)
+        if 'exclude' in item:
+            need(item.get('authority') in ('user','requirement','evidence'),
+                 name+' — для исключения укажите authority и проверяемое основание.')
+            record.update(state='excluded',basis=audit_text(item['exclude']))
+            record['source']=item['authority']+' · '+source
+            return
+        if 'open' in item:
+            record['basis']=audit_text(item['open'])
+            issues.append(label+' — '+record['basis'])
+            return
+        case=item['case']
+        need(isinstance(case,str) and re.fullmatch(KEY,case),'Проверьте ID проверки риска.')
+        record['case']=case
+        if group in ('prior','test'):
+            record['basis']=audit_text(item.get('basis'))
+        spec=plan.get(case) if full else current.get(case)
+        if not spec:
+            issues.append(label+' — нет '+case+' в охвате')
+            return
+        role=name if group=='roles' else item.get('role')
+        if group in ('flows','context','recovery') and (not has_text(role) or not has_text(spec.get('precondition'))):
+            issues.append(label+' — нужны роль и исходное состояние')
+            return
+        if role and role!=spec.get('role'):
+            issues.append(label+' — другая роль в '+case)
+            return
+        targets=spec.get('platforms',facts.get('platforms') or platforms or []) if full else list(spec.get('cells',{}))
+        targets=[p for p in targets if p not in spec.get('na',{})]
+        if not targets:
+            issues.append(label+' — нет применимого клиента')
+            return
+        if group in BOUNDARY:
+            effect=BOUNDARY[group]
+            found=[e for e in rows(spec,'effects') if e.get('id')==effect]
+            if (len(found)!=1 or found[0].get('phase')!='transition' or not has_text(found[0].get('expected'))
+                    or not isinstance(found[0].get('platforms',targets),list)
+                    or not set(targets)<=set(found[0].get('platforms',targets)) or spec.get('phase','final')!='final'):
+                issues.append(case+' — укажите переход '+effect+' и итог main')
+                return
+        if not final:
+            record['state']='planned'
+            return
+        check=current.get(case,{})
+        for p in targets:
+            cell=check.get('cells',{}).get(p,{})
+            if (not isinstance(cell,dict) or cell.get('status') not in ('pass','fail') or
+                    not direct(p,cell) or not has_text(cell.get('detail')) or
+                    any(spec.get(k) and spec[k]!=check.get(k) for k in ('role','precondition'))):
+                issues.append(case+'/'+p+' — нет прямой проверки риска')
+                return
+            if group in BOUNDARY and cell['status']=='pass':
+                first=cell.get(BOUNDARY[group])
+                if not has_text(first) or first.strip()==cell['detail'].strip():
+                    issues.append(case+'/'+p+' — нет отдельного наблюдения '+BOUNDARY[group])
+                    return
+        record['state']='checked'
+
+    if full:
+        # Transcribe actors when reading the sources, before deciding what to run.
+        # Keep this inventory independent of both the role dispositions and the test plan.
+        references=audit.get('roleSources',{})
+        need(isinstance(references,dict),'Проверьте список участников по источникам.')
+        actors=set()
+        for source,names in references.items():
+            need(isinstance(source,str) and re.fullmatch(KEY,source) and
+                 isinstance(names,list) and names,'Укажите ID источника и список ролей.')
+            for name in names:
+                actors.add(audit_text(name))
+        if not actors:
+            issues.append('нет списка ролей из исходных материалов')
+        for group,label in RISK_GROUPS.items():
+            items=audit.get(group,{})
+            need(isinstance(items,dict),'Нужен список по именам для '+label+'.')
+            if not items:
+                issues.append('не разобраны '+label)
+            for name,item in items.items():
+                assess(group,name,item)
+        roles=set(audit.get('roles',{}))
+        source_audit(audit,plan,actors,assess,issues)
+        if final and not reviewed(audit,rows(facts,'plan')):
+            issues.append('нет актуальной сверки материалов и исходного плана через plan-audit')
+        issues.extend('нет решения по роли из источника — '+role for role in sorted(actors-roles))
+        issues.extend('роль не сверена с источниками — '+role for role in sorted(roles-actors))
+        for role in sorted({s.get('role') for s in plan.values() if has_text(s.get('role'))}):
+            if not any(r['group']=='roles' and r['name']==role and 'case' in r for r in records):
+                issues.append('роль вне аудита — '+role)
+        both={r['case'] for r in records if r['group']=='context' and 'case' in r}
+        need(not any(r.get('case') in both for r in records if r['group']=='recovery'),
+             'Проверяйте сохранение и восстановление после отказа отдельными сценариями.')
+        previous=audit.get('history')
+        decisions=audit.get('prior',{})
+        need(isinstance(decisions,dict),'Проверьте решения по прежним рискам.')
+        if not previous:
+            issues.append('не проверена история задачи')
+        elif isinstance(previous,dict) and 'unavailable' in previous:
+            issues.append('история недоступна — '+audit_text(previous['unavailable']))
+        else:
+            import journal_io
+            journal_io.verify_risks(previous,facts)
+            for prior in previous['open']:
+                key=prior['id']
+                resolution=decisions.get(key,dict(source=key,open='не сопоставлен с новым планом'))
+                assess('prior',prior['name'],resolution,key)
+            need(set(decisions)<={r['id'] for r in previous['open']},'Неизвестный ID прежнего риска.')
+        if not previous or 'unavailable' in previous:
+            need(not decisions,'Для разбора прежних рисков нужен исходный список.')
+    if not final:
+        issues.extend(input_audit(facts,platforms,final=False)['gaps'])
+    if final:
+        suites=audit.get('suites',[])
+        if 'noTests' in audit:
+            need(not suites and isinstance(audit['noTests'],dict) and 'case' not in audit['noTests'],
+                 'Объясните отсутствие автотестов отдельно от прогонов.')
+            assess('test','Автотесты',audit['noTests'])
+        elif full and not suites:
+            issues.append('нет итогов автотестов или основания исключения')
+        for key,item in test_findings(suites):
+            assess('test',item.get('name'),item)
+            records[-1]['run']=key
+    gaps=list(dict.fromkeys(issues))
+    return dict(ready=not gaps,gaps=gaps,records=records)
+
+
+INPUT_FLOWS={
+    'effect':('input','final'),
+    'local':('input','blur','close','read','reload'),
+    'remote':('input','blur','close','request','response','read','reload'),
+}
+
+
+def input_plan(facts):
+    """Use the advance plan, or the check itself for a focused run without a task plan."""
+    return {c['id']:c for c in (rows(facts,'plan') or rows(facts,'checks')) if c.get('id')}
+
+
+def input_audit(facts,platforms=None,*,final=True):
+    """Compare the intended field and path with observations, including masked failures."""
+    specs=input_plan(facts)
+    current={c.get('id'):c for c in rows(facts,'checks')} if final else {}
+    gaps=[]
+    records=[]
+    controls={}
+    def gap(name,reason,category='actions'):
+        gaps.append(name+' — '+reason)
+        records.append(dict(group='input',name=name,source='Проверка ввода',state='open',basis=reason,category=category))
+    for key,spec in specs.items():
+        check=current.get(key,{})
+        config=spec.get('input')
+        if config is None:
+            if check.get('input') or any(isinstance(c,dict) and 'probe' in c for c in check.get('cells',{}).values()):
+                gap(key,'нет исходного плана действия')
+            continue
+        need(isinstance(config,dict) and set(config)<={'target','via','flow','want','kind','methods','skip','expect','basis','omit'},
+             key+' — проверьте input.')
+        target=audit_text(config.get('target'))
+        via=audit_text(config.get('via'))
+        flow=config.get('flow')
+        want=audit_text(config.get('want'))
+        methods=config.get('methods',[])
+        need(isinstance(flow,str) and flow in INPUT_FLOWS and isinstance(methods,list)
+             and all(isinstance(m,str) and re.fullmatch(KEY,m) for m in [via,*methods]),
+             key+' — сверьте flow и способы взаимодействия.')
+        required=set(methods)
+        if config.get('kind')=='stepper':
+            required.update(('typing','arrows'))
+        omit=config.get('omit',{})
+        need(isinstance(omit,dict) and via not in omit,key+' — нельзя исключить собственный способ.')
+        for method,reason in omit.items():
+            need(isinstance(method,str) and re.fullmatch(KEY,method) and isinstance(reason,dict)
+                 and set(reason)=={'exclude','authority'} and reason['authority'] in ('user','requirement','evidence'),
+                 key+' — объясните исключение способа ввода.')
+            records.append(dict(group='input',name=key+' '+method,source=reason['authority'],state='excluded',
+                                basis=audit_text(reason['exclude'])))
+        skip=config.get('skip',{})
+        expected=config.get('expect',{})
+        stages=INPUT_FLOWS[flow]
+        need(isinstance(skip,dict) and set(skip)<=set(stages)&{'blur','close'} and
+             isinstance(expected,dict) and set(expected)<=set(stages)-set(skip)-{'read','response','reload','final'},
+             key+' — нельзя подменить или исключить конечное чтение.')
+        if expected:
+            records.append(dict(group='input',name=key,source='Преобразование значения',state='planned',
+                                basis=audit_text(config.get('basis'))))
+        for phase,reason in skip.items():
+            records.append(dict(group='input',name=key+' '+phase,source='Неприменимо',state='excluded',
+                                basis=audit_text(reason)))
+        for value in expected.values():
+            audit_text(value)
+        clients=spec.get('platforms') or facts.get('platforms') or platforms or list(check.get('cells',{}))
+        for p in clients:
+            if p in spec.get('na',{}):
+                continue
+            name=key+'/'+p
+            group=(target,p,spec.get('role'),spec.get('precondition'),flow,want)
+            pair=controls.setdefault(group,dict(required=set(),paths=set(),before=set(),omit=set()))
+            pair['required'].update(required)
+            pair['paths'].add(via)
+            pair['omit'].update(omit)
+            if not final:
+                continue
+            cell=check.get('cells',{}).get(p,{})
+            if (not isinstance(cell,dict) or cell.get('status') not in ('pass','fail') or
+                    not cell.get('method') or not direct(p,cell)):
+                gap(name,'нет прямого результата','evidence')
+                continue
+            steps=check.get('actions',[])
+            steps=[steps] if isinstance(steps,str) else steps
+            if (not isinstance(steps,list) or not steps or not all(has_text(step) for step in steps)
+                    or (flow!='effect' and cell['status']=='pass' and len(steps)<2)):
+                gap(name,'не описаны действие и итоговая проверка','evidence')
+                continue
+            probe=cell.get('probe')
+            if not isinstance(probe,dict) or probe.get('target')!=target or probe.get('via')!=via:
+                gap(name,'не подтверждены элемент и способ действия')
+                continue
+            seen=probe.get('stages')
+            need(set(probe)=={'target','via','stages'} and isinstance(seen,dict) and
+                 set(seen)<={'before',*stages}-set(skip),name+' — проверьте состав наблюдений.')
+            for value in seen.values():
+                audit_text(value)
+            if 'before' in seen:
+                pair['before'].add(seen['before'])
+            missing=[s for s in ('before',*stages) if s not in skip and s not in seen]
+            wrong=[s for s in stages if s in seen and seen[s]!=expected.get(s,'ok' if s=='response' else want)]
+            if (wrong or missing) and cell['status']=='pass':
+                details=[]
+                if missing:
+                    details.append('нет наблюдений '+', '.join(missing))
+                if wrong:
+                    details.append('pass противоречит наблюдению '+', '.join(wrong))
+                gap(name,' · '.join(details),'transitions')
+            elif flow!='effect' and seen.get('before')==want and cell['status']=='pass':
+                gap(name,'исходное значение уже совпадает с ожидаемым')
+            else:
+                records.append(dict(group='input',name=name,source=target,state='checked',case=key,
+                                    client=p,via=via,basis=via+' · '+flow+' · '+', '.join(seen)))
+    for (target,p,*_),pair in controls.items():
+        missing=pair['required']-pair['paths']-pair['omit']
+        if facts.get('mode','full')=='full' and missing:
+            gap(target+'/'+p,'нет способа '+', '.join(sorted(missing)))
+        if len(pair['paths'])>1 and len(pair['before'])>1:
+            gap(target+'/'+p,'разные исходные значения для сравнения')
+    return dict(gaps=gaps,records=records)
+
+def analog_audit(facts,checks=None):
+    """Track the feature-local impact of observed defects independently of the initial plan."""
+    import diagnostics
+    reviews=facts.get('analogs',{})
+    need(isinstance(reviews,dict),'Для analogs нужен объект по ID багов.')
+    if checks is None:
+        checks=matrix([dict(c,id=c.get('id',f'C-{i+1:02d}')) for i,c in enumerate(rows(facts,'checks'))])
+    gaps=[]
+    records=[]
+    mode=facts.get('mode','full')
+    bugs=rows(facts,'issues')
+    def add(issue_id,site,source,state,basis,**details):
+        label=issue_id+' · '+site
+        records.append(dict(group='analog',name=label,source=source,state=state,basis=basis,**details))
+        if state=='open':
+            gaps.append('Аналоги '+label+' — '+basis)
+
+    if mode!='supplement':
+        for key in sorted(set(reviews)-{b.get('id',f'B-{i+1:02d}') for i,b in enumerate(bugs)}):
+            need(isinstance(key,str) and re.fullmatch(KEY,key),'Проверьте ID в analogs.')
+            add(key,'привязка',key,'open','нет соответствующего бага')
+
+    specs=input_plan(facts)
+    def measured(check,client,target,via,role):
+        cell=check.get('cells',{}).get(client,{})
+        config=specs.get(check.get('id'),{}).get('input',{})
+        return (config.get('target')==target and config.get('via')==via and
+                (not role or role==check.get('role')) and has_text(check.get('expected')) and
+                isinstance(cell,dict) and cell.get('status') in ('pass','fail') and
+                direct(client,cell) and has_text(cell.get('detail')))
+
+    for i,issue in enumerate(bugs):
+        bug=issue.get('id',f'B-{i+1:02d}')
+        primary=issue.get('criterion')
+        original=checks.get(primary,{})
+        clients={p for p,c in original.get('cells',{}).items()
+                 if isinstance(c,dict) and c.get('status')=='fail' and direct(p,c)}
+        retests={r['platform'] for r in rows(facts,'retests') if r.get('bug')==bug and r.get('status') in REOPEN}
+        clients.update(retests)
+        # Imported cards outside the requested retest are not a reason to expand it.
+        if issue.get('confirmed') is False or (mode!='full' and not clients and bug not in reviews):
+            continue
+        if bug not in reviews:
+            add(bug,'поиск',bug,'open','нет сверки общей логики')
+            continue
+        review=reviews[bug]
+        need(isinstance(review,dict),bug+' — проверьте analogs.')
+        source=audit_text(review.get('source'))
+        if 'open' in review:
+            need(set(review)=={'source','open'},'Не удаляйте найденные поля. Укажите open для каждого.')
+            add(bug,'поиск',source,'open',audit_text(review['open']))
+            continue
+        need(set(review)<={'source','scan','component','handler','save','extra','only','via','limit',
+                           'controlVia','noControl','targets'},bug+' — проверьте поля analogs.')
+        sites={}
+        if 'scan' in review:
+            scan=review['scan']
+            diagnostics.verify_scan(scan)
+            component=scan['component']
+            sites={k:v for k,v in scan['sites'].items() if k!=scan['seed']}
+            need('component' not in review,'Название компонента уже есть в scan.')
+        else:
+            component=audit_text(review.get('component'))
+        mechanism=' · '.join([component,audit_text(review.get('handler')),audit_text(review.get('save'))])
+        add(bug,'механизм',source,'checked',mechanism)
+        if 'limit' in review:
+            add(bug,'границы поиска',source,'open',audit_text(review['limit']))
+        extra=review.get('extra',{})
+        need(isinstance(extra,dict) and len(extra)<=300,'Проверьте дополнительные места использования.')
+        for key,value in extra.items():
+            need(isinstance(key,str) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,23}',key),
+                 'Для дополнительных аналогов используйте короткие ID.')
+            sites[key]=audit_text(value)
+        targets=review.get('targets',{})
+        need(isinstance(targets,dict) and set(targets)<=set(sites),'Сверьте targets со списком привязок.')
+        if not sites:
+            if specs.get(primary,{}).get('input',{}).get('kind')=='stepper' and 'scan' not in review:
+                add(bug,'поиск',source,'open','для числового поля сверьте инвентарь привязок')
+                continue
+            if 'only' in review and 'limit' not in review:
+                add(bug,'границы поиска',source,'excluded',audit_text(review['only']))
+            elif 'limit' not in review:
+                add(bug,'поиск',source,'open','нужны границы поиска и основание отсутствия аналогов')
+            continue
+        need('only' not in review,'Для каждого найденного поля нужно отдельное решение.')
+        via=audit_text(review.get('via'))
+        if 'scan' in review and mode=='full':
+            target=scan['sites'][scan['seed']]
+            first=specs.get(primary,{}).get('input',{})
+            if first.get('target')!=target or first.get('via')!=via:
+                add(bug,'исходное поле',source,'open','исходный сценарий расходится с привязкой или способом')
+            for p in original.get('cells',{}):
+                if not set(scan['paths'].get(scan['seed'],[]))-set(first.get('omit',{}))<={
+                        spec['input']['via'] for key,spec in specs.items() if
+                        (spec.get('input') or {}).get('target')==target and p in checks.get(key,{}).get('cells',{})}:
+                    add(bug,'исходное поле',source,'open','сверьте способы ввода на '+p)
+        methods={'case':via}
+        if 'controlVia' in review:
+            control=audit_text(review['controlVia'])
+            need(control.casefold()!=via.casefold() and 'noControl' not in review,
+                 'Контроль должен использовать другой способ действия.')
+            methods['controlCase']=control
+        if not clients:
+            # An issue fixed during development still requires checking its siblings.
+            saved=history.systems(issue,facts.get('configurations',{}))['systems']
+            clients={history.client_for(s) for s in saved}
+        used={primary}
+        identities={specs.get(primary,{}).get('input',{}).get('target')}
+        for key,label in sites.items():
+            site=key+' '+audit_text(label)
+            item=targets.get(key,{'open':'нет решения по найденному аналогу'})
+            need(isinstance(item,dict),'Проверьте решение по аналогу '+key)
+            if 'exclude' in item:
+                need(set(item)=={'authority','exclude'} and item['authority'] in ('user','requirement','evidence'),
+                     'Обоснуйте исключение аналога '+key)
+                add(bug,site,source,'excluded',item['authority']+' · '+audit_text(item['exclude']))
+                continue
+            if 'open' in item:
+                need(set(item)=={'open'},'Отделите открытый риск от результата проверки.')
+                add(bug,site,source,'open',audit_text(item['open']))
+                continue
+            need(set(item)<=set(methods)|{'target'},'Проверьте методы проверки '+key)
+            target=label if key not in extra and label!='dynamic' else audit_text(item.get('target'))
+            need(target not in identities,'Различайте конкретные элементы с общей привязкой.')
+            identities.add(target)
+            need(item.get('target',target)==target,'Цель расходится с привязкой '+key)
+            base=specs.get(item.get('case'),{}).get('input',{})
+            paths=set(review.get('scan',{}).get('paths',{}).get(key,[]))-set(base.get('omit',{}))
+            if paths-set(methods.values()):
+                add(bug,site,source,'open','пропущен способ '+', '.join(sorted(paths-set(methods.values()))))
+            elif 'controlVia' not in review:
+                if 'noControl' in review:
+                    add(bug,site,source,'excluded',audit_text(review['noControl']))
+                else:
+                    add(bug,site,source,'open','нет независимого контроля или основания его отсутствия')
+            for field,method in methods.items():
+                case=item.get(field)
+                if not case:
+                    add(bug,site,source,'open','нет проверки · '+method)
+                    continue
+                need(isinstance(case,str) and re.fullmatch(KEY,case) and case not in used,
+                     'Для каждого аналога и способа нужен отдельный ID проверки.')
+                used.add(case)
+                check=checks.get(case,{})
+                for client in sorted(clients):
+                    if mode=='supplement' and client not in check.get('cells',{}):
+                        continue  # The merged report verifies historical cells separately.
+                    title=site+' · '+method+' · '+client
+                    config=specs.get(case,{}).get('input',{})
+                    if (not measured(check,client,target,method,original.get('role')) or
+                            any(base.get(k)!=config.get(k) for k in ('want','flow'))):
+                        add(bug,title,source,'open','нет результата тем же способом до конечного состояния',case=case)
+                    else:
+                        add(bug,title,source,'checked',check['cells'][client]['status'],case=case,
+                            bug=bug,primary=primary,client=client)
+    return dict(gaps=gaps,records=records)
+
+
+def final_review(facts,platforms,checks,plan_gaps,analog,inputs):
+    """Return only outstanding questions. No second matrix or additional user questionnaire."""
+    raw={c.get('id'):c for c in rows(facts,'checks')}
+    pending={'scope':[],'basis':list(plan_gaps),'actions':list(analog['gaps']),'evidence':[],'transitions':[]}
+    missing=[]
+    for spec in rows(facts,'plan'):
+        case=spec['id']
+        for p in spec.get('platforms',facts.get('platforms') or platforms or []):
+            key=case+'/'+p
+            cell=checks.get(case,{}).get('cells',{}).get(p,{})
+            status=cell.get('status')
+            if p in spec.get('na',{}) and status=='na':
+                continue
+            if status not in ('pass','fail'):
+                pending['scope'].append(key)
+            elif not direct(p,cell) or not has_text(cell.get('detail')):
+                pending['evidence'].append(key)
+            if not has_text(spec.get('expected')):
+                pending['basis'].append(key)
+            if status!='pass':
+                continue
+            observed=raw.get(case,{}).get('cells',{}).get(p,{})
+            for effect in rows(spec,'effects'):
+                if effect.get('phase')!='transition' or p not in effect.get('platforms',[p]):
+                    continue
+                name=effect.get('id')
+                need(isinstance(name,str) and re.fullmatch(KEY,name),'Сверьте ID перехода.')
+                first=observed.get(name) if isinstance(observed,dict) else None
+                if not has_text(first) or first.strip()==cell.get('detail','').strip():
+                    pending['transitions'].append(key+'/'+name)
+                    missing.append(key+' — нет отдельного наблюдения '+name)
+    for rec in inputs['records']:
+        if rec['state']=='open':
+            pending[rec.get('category','actions')].append(rec['name'])
+    # Full reasons are already in gaps. Keep the final checklist compact.
+    return {k:len(set(v)) for k,v in pending.items() if v},missing
+
+
 def coverage(facts,platforms=None):
     """Compare an independently chosen scope with this run. No Markdown or I/O."""
     checks=matrix(rows(facts,'checks'))
@@ -295,7 +1002,7 @@ def coverage(facts,platforms=None):
     return result
 
 
-def evaluate(facts,platforms,checks,*,retained=()):
+def evaluate(facts,platforms,checks,*,retained=(),sources=()):
     need(facts.get('mode','full') in ('full','quick','bug','regression'),'Проверьте mode прогона.')
     plan={}
     for item in rows(facts,'plan'):
@@ -383,8 +1090,21 @@ def evaluate(facts,platforms,checks,*,retained=()):
     gaps.extend(key+' основной баг' for key in open_bugs)
     if not counts['required']:
         gaps.append('нет применимых проверок')
+    # Supplements reuse the previous scope. Never erase a declared audit gap on merge.
+    reuse=sources and 'audit' not in facts and not any(
+        any(marker in (s.get('decision') or s.get('recap',{}).get('decision',''))
+            for marker in ('Аудит не завершён.','Открытые риски — ')) for s in sources)
+    audit={'gaps':[]} if reuse else plan_audit(facts,platforms,final=True)
+    analog=analog_audit(facts,checks)
+    inputs=input_audit(facts,platforms)
+    review,missing=final_review(facts,platforms,checks,audit['gaps'],analog,inputs)
+    audit['gaps'].extend(missing)
+    audit['gaps'].extend(analog['gaps'])
+    audit['gaps'].extend(inputs['gaps'])
+    gaps.extend(audit['gaps'])
     verdict='fix' if counts['failed'] else 'other' if gaps else 'ok'
-    return dict(verdict=verdict,**counts,gaps=gaps),issues,entries
+    return dict(verdict=verdict,**counts,gaps=gaps,auditGaps=audit['gaps'],selfReview=review,
+                analogGaps=analog['gaps'],inputGaps=inputs['gaps']),issues,entries
 
 
 def verify_fix(item):
@@ -685,11 +1405,18 @@ def decision(facts,review,checks):
     """Only a complete acceptance run may produce a task-level decision."""
     mode=facts.get('mode','full' if 'plan' in facts or 'verdict' in facts else 'quick')
     labels={'quick':'Быстрая проверка','bug':'Проверка бага','regression':'Регресс'}
+    # Keep binding names, paths through the implementation and technical notes out of the public report.
+    analog=set(review['analogGaps']+review['inputGaps'])
+    def public(gaps):
+        visible=[gap for gap in gaps if gap not in analog]
+        if analog:
+            visible.append('Остались непроверенные риски в связанных сценариях')
+        return visible
     claimed=facts.get('verdict')
     if mode=='full':
         verdict=review['verdict']
         failed=[f'{c["id"]}/{p}' for c in checks for p,v in sorted(c['cells'].items()) if v['status']=='fail']
-        reasons=failed+review['gaps']
+        reasons=failed+public(review['gaps'])
         need(claimed is None or claimed==verdict,
              f'Вердикт расходится с проверкой ({verdict}). Сверьте coverage. '+', '.join(reasons[:6]))
         title={'ok':'Задача принята.','fix':'Нужна доработка.','other':'Приёмка остаётся открытой.'}[verdict]
@@ -697,6 +1424,8 @@ def decision(facts,review,checks):
             return title+f' Пройдено {review["passed"]} из {review["required"]} обязательных проверок.'
         count=sum(len(c['cells']) for c in checks)
         summary=title+' '+' · '.join(reasons[:6])
+        if review['auditGaps']:
+            summary+=' Аудит не завершён.'
         if facts.get('plan') and not facts.get('_legacyPlan') and not any(
                 gap.endswith(' вне плана') for gap in review['gaps']):
             summary+=f' Матрица плана — {count}, исключений — {review["na"]}.'
@@ -710,6 +1439,8 @@ def decision(facts,review,checks):
     gaps=' Без завершённой проверки — '+', '.join(pending)+'.' if pending else ''
     if mode in ('bug','quick') and any(r.get('status')=='Не проверен' for r in facts.get('retests',[])):
         gaps+=' Есть неподтверждённые исходные условия.'
+    if review['auditGaps']:
+        gaps+=' Открытые риски — '+' · '.join(public(review['auditGaps'])[:3])+'.'
     return (labels[mode]+f'. Пройдено {passed}, с ошибкой {failed}, остальные {len(cells)-passed-failed}.'+gaps+' '
             'Оценка только в пределах прогона.')
 
@@ -1151,9 +1882,9 @@ def device_label(system,clean):
     return ', '.join(filter(None,parts))
 
 
-def publication(payload,platforms=None,*,retained=(),sources=()):
+def publication(payload,platforms=None,*,retained=(),sources=(),review_out=None):
     """Same checks for preflight and final send. Older history is never a new observation."""
-    data=report(payload,platforms,retained=retained,sources=sources)
+    data=report(payload,platforms,retained=retained,sources=sources,review_out=review_out)
     facts=payload.get('facts',payload)
     if facts.get('mode')=='regression':
         need(facts.get('plan'),'Для регресса передайте исходный план.')
@@ -1203,10 +1934,12 @@ def publication(payload,platforms=None,*,retained=(),sources=()):
     return data
 
 
-def report(payload,platforms=None,*,retained=(),sources=()):
+def report(payload,platforms=None,*,retained=(),sources=(),review_out=None):
     """Convert explicitly supplied facts to the bot schema, without writing a document."""
     facts=payload.get('facts',payload)
     need(isinstance(facts,dict),'Нужны факты проверки.')
+    need('materials' not in payload and 'materials' not in facts,
+         'Исходные материалы передавайте только в локальную сверку plan-audit.')
     result=fields(facts,('title','branch','frontend','backend','context'))
     need(not any(facts.get(k) for k in ('media','attachments')),
          'Привяжите файлы к багу или вопросу через attachments.')
@@ -1239,7 +1972,13 @@ def report(payload,platforms=None,*,retained=(),sources=()):
         check=fields(c,('name','actions','expected','role','precondition'))
         need(check.get('name') and len(check['name'])<=500 and c['cells'],'Укажите имя проверки и результаты.')
         checks.append(dict(check,id=c['id'],cells=c['cells'].copy()))
-    review,issues,result['retests']=evaluate(facts,platforms,checked,retained=retained)
+    scoped=facts if 'mode' in facts or 'plan' in facts or 'verdict' in facts else dict(facts,mode='quick')
+    review,issues,result['retests']=evaluate(scoped,platforms,checked,retained=retained,sources=sources)
+    if review_out is not None:
+        review_out.update(review)
+    passed={c['id']+'/'+p for c in checks for p,cell in c['cells'].items() if cell['status']=='pass'}
+    invalid=[gap for gap in review['inputGaps'] if gap.partition(' — ')[0] in passed]
+    need(not invalid,'Нельзя публиковать неподтверждённый pass. Сверьте coverage. '+' · '.join(invalid[:3]))
     for raw_row,entry in zip(facts.get('retests',[]),result['retests']):
         if id(raw_row) not in retained and entry['status']=='Исправлен':
             need('systemIndex' in entry,'Другой клиент не подтверждает исправление '+entry['bug']+'.')

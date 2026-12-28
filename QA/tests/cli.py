@@ -27,6 +27,23 @@ def browser():
     pack=fixture()
     doc=compact.page_compact(pack,[],None)
     subprocess.run(['node',str(ROOT/'tests/template.cjs')],input=json.dumps({'fixture':doc}).encode(),check=True)
+    # The evaluator receives only measurements, never the fault label or expected outcome.
+    import mdreport as md
+    observed=json.loads(subprocess.check_output(['node',str(ROOT/'tests/template.cjs'),'--inputs'],input=b'{"form":1}'))
+    controls=[None,'target','blur','request','request','response','read','reload','request',None]
+    assert len(observed)==len(controls)
+    for index,probe in enumerate(observed):
+        spec=dict(id='C',platforms=['pc'],input=dict(target='rules.large',flow='remote',
+                  via='arrows' if index>=8 else 'typing',want='5'))
+        cell=dict(method='ui',status='pass',detail='Число проверено.',probe=probe)
+        data=dict(plan=[spec],checks=[dict(id='C',actions=['Изменить лимит','Открыть снова'],cells=dict(pc=cell))])
+        result=md.input_audit(data)
+        expected=controls[index]
+        if expected is None:
+            assert not result['gaps'],result
+        else:
+            assert result['gaps'] and ('элемент' if expected=='target' else expected) in result['gaps'][0],result
+    print('OK: isolated Chrome form, 8 seeded faults detected, 2 clean controls accepted')
 
 
 def state(folder):
@@ -73,6 +90,57 @@ with tempfile.TemporaryDirectory() as tmp:
     result=json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)
     assert result['verdict']=='other' and result['gaps'] and result['passed']==0
     run['checks']=[dict(id='C1',cells={'pc':dict(status='pass',detail='Б')})]
+    assert json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)['auditGaps']
+    assert not json.loads(invoke('plan-audit',raw=json.dumps(run).encode()).stdout)['ready']
+    material=(ROOT/'qa-acceptance/references/example.md').read_text('utf8')
+    demo=json.loads(material.split('```json')[3].split('```')[0])
+    run.update(task='901',release='800',audit=demo['audit'])
+    run['plan'][0].update(source='S1',role='Редактор',precondition='Проект синий',expected='Цвет остаётся синим.')
+    run['checks'][0].update(role='Редактор',precondition='Проект синий')
+    original=dict(T=dict(kind='task',text='Переименовать проект.'),S1=dict(kind='docs',text='Цвет сохраняется.'),
+                  M=dict(kind='design',text='Синяя метка.'),E=dict(kind='environment',text='Редактор может менять название.'))
+    assert json.loads(invoke('source-scan',raw=json.dumps(original).encode()).stdout)==run['audit']['inventory']
+    markup='<Counter v-model="data.first" @input="save" /><counter v-model.number="data.second" />'
+    probe=dict(file='Form',model='data.first',files=dict(Form=markup,Panel=(
+        '<!-- <Counter v-model="hidden" /> --><Field :model-value="n" @change="save" />'
+        '<Other v-model="unrelated" /><Counter :model-value="choose(privateValue)" />')))
+    found=invoke('analog-scan',raw=json.dumps(probe).encode())
+    assert json.loads(found.stdout)['sites']=={'Form.1':'data.first','Form.2':'data.second',
+                                               'Panel.1':'n','Panel.2':'dynamic'}
+    assert b'privateValue' not in found.stdout and not found.stderr
+    for handler in ('Number.isInteger','normalize','save'):
+        form='<Stepper v-model="data.a"/><Other v-model="data.b"/><Button v-model="data.c"/>'
+        code=f'<script>function validate(data) {{return {handler}(data.a) && {handler}(data.b)}} // {handler}(data.c)\n</script>'
+        shared=dict(file='Edit',model='data.a',files={'Edit':form,'Logic':code})
+        scan=json.loads(invoke('analog-scan',raw=json.dumps(shared).encode()).stdout)
+        assert scan['sites']=={'Edit.1':'data.a','Edit.2':'data.b'} and scan['reasons']['Edit.2']=='logic'
+        assert scan['paths']=={'Edit.1':['typing','arrows']}
+    cues={'T':dict(kind='task',text='Поле меняется с клавиатуры, стрелками или вставкой из буфера.')}
+    assert json.loads(invoke('source-scan',raw=json.dumps(cues).encode()).stdout)['T']['methods']['1']==[
+        'typing','arrows','paste']
+    for bad in [dict(probe,model='missing'),dict(probe,files=dict(Form=markup*2)),
+                dict(probe,files={'../Form':markup}),dict(probe,path='local')]:
+        assert invoke('analog-scan',raw=json.dumps(bad).encode()).returncode
+    def audited(materials):
+        return json.loads(invoke('plan-audit',raw=json.dumps(dict(facts=run,materials=materials)).encode()).stdout)
+    assert not json.loads(invoke('plan-audit',raw=json.dumps(run).encode()).stdout)['ready']
+    accepted=audited(original)
+    assert accepted['ready'] and accepted['review']==run['audit'].pop('review')
+    methods=dict(original,T=dict(kind='task',text='Поле меняется с клавиатуры и стрелками.'))
+    run['audit']['inventory']=json.loads(invoke('source-scan',raw=json.dumps(methods).encode()).stdout)
+    blocked=audited(methods)
+    assert not blocked['ready'] and any('arrows' in gap for gap in blocked['gaps'])
+    run['audit']['inventory']=json.loads(invoke('source-scan',raw=json.dumps(original).encode()).stdout)
+    assert json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)['verdict']=='other'
+    run['audit']['review']=accepted['review']
+    assert not audited(dict(original,S1=dict(kind='docs',text='Цвет изменяется.')))['ready']
+    assert not audited(dict(original,extra=dict(kind='docs',text='Нужно подтверждение.')))['ready']
+    signals={'E':dict(kind='environment',text='1. Права ассистента ограничены. Вторую запись видит наблюдатель.\nКод 823644.')}
+    indexed=invoke('source-scan',raw=json.dumps(signals).encode())
+    assert indexed.returncode==0 and b'823644' not in indexed.stdout+indexed.stderr
+    content=json.loads(indexed.stdout)['E']
+    assert content['count']==3 and content['hints']=={'1':['Ассистент'],'2':['Наблюдатель']}
+    assert state(home)==start
     assert json.loads(invoke('coverage',raw=json.dumps(run).encode()).stdout)['verdict']=='ok'
     card=dict(kind='bug',id='B1',criterion='C1',systems=[dict(platform='pc')],title='Имя',actual='Пусто')
     scoped=json.loads(invoke('retest-plan',raw=json.dumps(card).encode()).stdout)
@@ -88,12 +156,17 @@ with tempfile.TemporaryDirectory() as tmp:
     run=dict(backend='API',plan=[dict(id='S1',expected='Б')],
              checks=[dict(id='S1',cells={'backend':dict(status='pass',method='api',detail='GET вернул Б')})])
     result=invoke('coverage','--platforms','backend',raw=json.dumps(run).encode())
-    assert json.loads(result.stdout)['verdict']=='ok'
+    partial=json.loads(result.stdout)
+    assert partial['passed']==1 and partial['verdict']=='other' and partial['auditGaps']
     log=b'0 errors\n0 failed\n10 errors\nfailed: private\n'
     markers=json.loads(invoke('summary','--stdin',raw=log).stdout)
     assert not markers['complete'] and markers['markers']['error']['firstLines']==[3,4]
     suite=dict(name='example',status='passed',assertionResults=[dict(status='passed')])
     good=dict(numTotalTests=1,numPassedTests=1,numFailedTests=0,success=True,testResults=[suite])
+    mismatch=dict(good,testResults=[dict(suite,assertionResults=[dict(status='failed')])])
+    observed=json.loads(invoke('summary','--stdin','--exit-code','0','--expected-tests','1',
+                               raw=json.dumps(mismatch).encode()).stdout)
+    assert observed['failed']==1 and not observed['complete']
     def complete(data,expected=1,code=0):
         result=invoke('summary','--stdin','--exit-code',str(code),'--expected-tests',str(expected),
                       raw=json.dumps(data).encode())

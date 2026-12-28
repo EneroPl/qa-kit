@@ -336,9 +336,12 @@ def exercise_supplements(run_cli,c):
     assert 'недоступен просмотр' not in summary['context'] and 'API на второй' in summary['context']
     assert len(s.keys)==start+1
     # Public bot documents expose the matrix, not the original input plan.
-    def roundtrip(facts,changes):
+    def roundtrip(facts,changes,*,legacy=True):
         saved=hub.md.publication(dict(meta,mode='full',**facts))
-        previous=doc(14,checks=saved['checks'],decision=saved['recap']['decision'])
+        decision=saved['recap']['decision']
+        if legacy:  # Earlier versions kept matrix metadata without the audit marker.
+            decision=decision.replace(' Аудит не завершён.','')
+        previous=doc(14,checks=saved['checks'],decision=decision)
         s.docs={previous['id']:previous}
         request=dict(facts=dict(payload['facts'],checks=changes))
         return execute('preview',request)[0]
@@ -350,6 +353,7 @@ def exercise_supplements(run_cli,c):
     assert missing['checks']==7 and missing['coverage']['required']==14
     assert missing['coverage']['verdict']=='other' and 'SPAN-07' in missing['decision']
     assert roundtrip(facts,complete)['coverage']['verdict']=='ok'
+    assert roundtrip(facts,complete,legacy=False)['coverage']['verdict']=='other'
     cond=dict(role='Читатель',precondition='Общий календарь')
     facts=dict(plan=[dict(history.scenario_plan(complete[0]),**cond),history.scenario_plan(complete[1])],
                checks=deepcopy(complete[:2]))

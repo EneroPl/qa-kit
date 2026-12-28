@@ -401,6 +401,180 @@ def cli(*args,data=None):
     return json.loads(output.getvalue())
 
 
+def transition_control():
+    """A later correction cannot prove that the very first selection preserved the saved one."""
+    def run(start,selected,final,*,missing=False):
+        auto=start=='auto'
+        want={'B'} if auto else {'A','B'}
+        expected='Заменён автоматический выбор.' if auto else 'Сохранены оба значения.'
+        spec=dict(id='C1',source='S1',platforms=['pc'],precondition=start,expected=expected,
+                  effects=[dict(id='first',phase='transition',expected=expected)])
+        log=j.start('full',task=901,sources=[SOURCE],plan=[spec])
+        j.record(log,'setup','Значение A выбрано.',system=PC,**UNIT)
+        j.record(log,'action','Добавили B один раз.',**UNIT)
+        failed=not missing and selected!=want
+        if missing:
+            j.record(log,'gap','Первое состояние не снято.',effect='first',**UNIT)
+        else:
+            j.record(log,'observe','Сразу видно '+','.join(sorted(selected)),effect='first',
+                     phase='transition',status='fail' if failed else 'pass',**UNIT)
+        j.record(log,'action','Повторно открыли сохранённую запись.',**UNIT)
+        j.record(log,'observe','После открытия видно '+','.join(sorted(final)),effect='main',
+                 status='pass' if final==want else 'fail',**UNIT)
+        j.record(log,'cleanup','Данные удалены.')
+        status='fail' if failed or final!=want else 'unknown' if missing else 'pass'
+        check=dict(id='C1',name='Первый выбор',precondition=start,expected=expected,
+                   cells={'pc':dict(status=status,detail='После открытия видно '+','.join(sorted(final)))})
+        facts=dict(mode='full',task='901',frontend='demo',backend='api',plan=[spec],checks=[check])
+        if status=='fail':
+            facts['issues']=[dict(id='B1',criterion='C1',title='Первый выбор удалён',
+                                 actual='Сразу остаётся только B.',systems=[PC])]
+        return dict(facts=facts,journal=log)
+
+    for initial in ('auto','standard','custom'):
+        days={'B'} if initial=='auto' else {'A','B'}
+        good=run(initial,days,days)
+        assert prepare(good)['complete'] and md.coverage(good['facts'])['verdict']=='ok'
+    for final in ({'B'},{'A','B'}):
+        bad=run('standard',{'B'},final)
+        trace=prepare(bad)
+        assert api.analyze(j.finish(trace,RID))[0]['failed'][0]=='first'
+        assert md.failure_summary(md.publication(bad))=={'C1/pc':['B1']}
+        partial=deepcopy(bad)
+        partial['journal']['events']=[e for e in partial['journal']['events']
+                                      if e['kind']!='observe' or e['effect']!='main']
+        incomplete=prepare(partial)
+        assert not incomplete['complete'] and any(
+            e['kind']=='gap' and 'main' in e['text'] for e in incomplete['events'])
+        assert incomplete['events'][-1]['status']=='fail'
+        bad['facts'].pop('issues')
+        reject(prepare,bad)
+        bad['facts']['checks'][0]['cells']['pc']['status']='pass'
+        reject(prepare,bad)
+    incomplete=run('standard',set(),{'A','B'},missing=True)
+    assert not prepare(incomplete)['complete'] and md.coverage(incomplete['facts'])['verdict']=='other'
+    assert not md.publication(incomplete)['issues']
+    incomplete['facts']['checks'][0]['cells']['pc']['status']='pass'
+    reject(prepare,incomplete)
+    for status in ('pass','fail'):
+        late=run('standard',{'A','B'} if status=='pass' else {'B'},{'A','B'})
+        events=late['journal']['events']
+        i=next(i for i,e in enumerate(events) if e['kind']=='observe')
+        untimed=deepcopy(late)
+        del untimed['journal']['events'][i]['at']
+        reject(prepare,untimed)
+        events[i],events[i+1]=events[i+1],dict(events[i],at=events[i+1]['at'])
+        reject(prepare,late)
+    print('OK: saved and automatic choices, first action, final read, missing and late observations')
+
+
+def adjacent_control():
+    """Independent example: a form fix leaves viewing intact but silently drops typed limits."""
+    for mode in ('bug','quick'):
+        original=dict(UNIT,bug='B1',systemIndex=0)
+        log=j.start(mode,task=901,sources=[dict(id='S1',label='Настройки лимита, раздел 1')])
+        j.record(log,'scope','ПК, Firefox. Изменена проверка значения при закрытии.',origin='user')
+        expected='Лимит остался равен 3.'
+        action='Открыть настройки и закрыть без правок.'
+        j.record(log,'plan',expected,source='S1',effect='main',**original)
+        j.record(log,'setup','Исходный лимит 3.',system=PC,**original)
+        j.record(log,'action',action,**original)
+        j.record(log,'observe',expected,effect='main',status='pass',**original)
+        facts=dict(mode=mode,task='901',title='Лимит',release='800',frontend='web-42',backend='api-12',
+                   selectedBugs=['B1'],handoff=False,
+                   checks=[dict(id='C1',name='Просмотр настроек',expected=expected,actions=[action],
+                                cells=dict(pc=dict(status='pass',detail=expected)))],
+                   issues=[dict(id='B1',title='Просмотр сбрасывает лимит',criterion='C1',steps=[action],
+                                expected=expected,actual='Лимит сброшен.',systems=[PC])],
+                   retests=[dict(bug='B1',status='Исправлен',platform='pc',system=PC,build='42',
+                                 note=expected,conditionMet=True,expectedMet=True)])
+        data=dict(facts=facts,journal=log,requestKey=secrets.token_hex(16))
+        for key,method,outcome in [('K','Клавиатура','fail'),('S','Стрелка','pass')]:
+            unit=dict(case=key,platform='pc')
+            reason='Ручной ввод даёт строку для новой проверки числа.' if key=='K' else 'Контроль того же значения числом.'
+            link=dict(bug='B1',systemIndex=0,reason=reason)
+            expected='После открытия лимит равен 4.'
+            observed='После открытия лимит равен '+('3.' if outcome=='fail' else '4.')
+            facts['checks'].append(dict(id=key,name=method,expected=expected,adjacentTo=link,
+                                      cells={'pc':dict(status=outcome,detail=observed)}))
+            j.record(log,'scope',reason,source='S1',effect='main',**unit)
+            j.record(log,'plan',expected,effect='main',source='S1',**unit)
+            j.record(log,'setup','Исходный лимит 3.',system=PC,**unit)
+            j.record(log,'action',method+' — установить 4, сохранить, открыть.',system=PC,**unit)
+            j.record(log,'observe',observed,effect='main',status=outcome,**unit)
+        j.record(log,'cleanup','Настройки восстановлены.')
+        facts['issues'].append(dict(id='B2',criterion='K',title='Лимит не сохранён',
+                                    steps=['Ввести 4 с клавиатуры и открыть повторно.'],
+                                    expected=expected,actual='Вернулось 3.',systems=[PC]))
+        trace=prepare(data)
+        out=md.publication(data)
+        assert trace['complete'] and len(out['checks'])==3 and len(out['issues'])==2
+        assert md.failure_summary(out)=={'K/pc':['B2']} and 'adjacentTo' not in qa.inline(out)
+        assert [(e['bug'],e['status']) for e in out['retests']]==[('B1','Исправлен')]
+        assert any('Смежная проверка для B1' in e['text'] and 'B2' in e['text'] for e in trace['events'])
+        assert [row['bug'] for row in history.retest_plan(facts)['targets']]==['B1']
+        good=deepcopy(data)
+        good['facts']['issues'].pop()
+        good['facts']['checks'][1]['cells']['pc'].update(status='pass',detail=expected)
+        good['facts']['checks'][1]['adjacentTo'].pop('systemIndex')
+        next(e for e in good['journal']['events'] if e.get('case')=='K' and e['kind']=='observe').update(
+            status='pass',text=expected)
+        assert prepare(good)['complete'] and not md.failure_summary(md.publication(good))
+        paired=deepcopy(data)
+        paired['facts']['issues'][1]['relatedChecks']={'S':['pc']}
+        paired['facts']['checks'][2]['cells']['pc'].update(status='fail',detail='Вернулось 3.')
+        next(e for e in paired['journal']['events'] if e.get('case')=='S' and e['kind']=='observe').update(
+            status='fail',text='Вернулось 3.')
+        assert prepare(paired)['complete'] and md.failure_summary(md.publication(paired))=={
+            'K/pc':['B2'],'S/pc':['B2']}
+        dual=paired['facts']
+        chrome=dict(PC,browser='Chrome')
+        dual['issues'][0]['systems'].append(chrome)
+        dual['retests'][0]['systemIndex']=0
+        dual['retests'].append(dict(dual['retests'][0],systemIndex=1,system=chrome))
+        dual['checks'][2]['adjacentTo']['systemIndex']=1
+        reject(md.publication,paired)
+        dual['issues'][1]['systems'].append(chrome)
+        assert md.failure_summary(md.publication(paired))=={'K/pc':['B2'],'S/pc':['B2']}
+        dual['issues'][1]['systems'].append(dict(PC,browser='Safari'))
+        reject(md.publication,paired)
+        dual['issues'][1]['systems'].pop()
+        dual['checks'][2]['adjacentTo'].pop('systemIndex')
+        reject(md.publication,paired)
+        for change in (dict(bug='B2'),dict(reason=' '),dict(reason='a'*301),dict(systemIndex=2)):
+            wrong=deepcopy(data)
+            wrong['facts']['checks'][1]['adjacentTo'].update(change)
+            reject(prepare,wrong)
+        for damage in ('missing','unlinked','foreign','other-client','other-device','no-journal-fact',
+                       'changed-browser','extra-retest','wrong-selection'):
+            wrong=deepcopy(data)
+            f=wrong['facts']
+            if damage=='missing':
+                f['issues'].pop()
+            if damage=='unlinked':
+                f['checks'][1].pop('adjacentTo')
+            if damage=='foreign':
+                f['issues'][1]['criterion']='C1'
+            if damage=='other-client':
+                cells=f['checks'][2]['cells']
+                cells['mobile']=cells.pop('pc')
+            if damage=='other-device':
+                f['issues'][1]['systems']=[dict(PC,browser='Chrome')]
+            if damage=='changed-browser':
+                next(e for e in wrong['journal']['events'] if e.get('case')=='S'
+                     and e['kind']=='action')['system']=dict(PC,browser='Chrome')
+            if damage=='wrong-selection':
+                f['selectedBugs']=['B3']
+                reject(history.retest_plan,f)
+            if damage=='no-journal-fact':
+                wrong['journal']['events']=[e for e in wrong['journal']['events'] if e.get('case')!='S']
+            if damage=='extra-retest':
+                f['retests'].append(dict(f['retests'][0],bug='B2'))
+            reject(prepare,wrong)
+    print('OK: focused retest, nearby checks on original device, separate new failure and unchanged original status')
+    return data
+
+
 def requirement_control():
     """Separate the actual permission from a disputed message in another session."""
     sources=[dict(id='OWNER',label='Переключение владельцем'),
@@ -640,6 +814,17 @@ def integration(server,folder):
     reject(client.request,'GET',BASE+'/'+current+'?other=secret')
     reject(client.request,'POST',BASE,b'{}',key='bad')
     reject(api.address,RID,current,case='C1&private=1')
+    nearby=adjacent_control()
+    result=subprocess.run(command,input=hub.packed(nearby),capture_output=True,check=True,cwd=root)
+    assert json.loads(result.stdout)['journalPreview']['complete']
+    result=hub.send(client,nearby,{},['pc'])
+    assert result['saved'] and result['journal']['saved']
+    assert server.submitted==md.publication(nearby)
+    assert md.failure_summary(server.submitted)=={'K/pc':['B2']}
+    saved=api.read(client,RID,nearby['journal']['run'])
+    assert {e['case']:e['status'] for e in saved['events'] if e['kind']=='decision'}=={
+        'C1':'Исправлен','K':'fail','S':'pass'}
+    assert not list(root.iterdir())
     # Only this explicit command may render. Keep the export in a disposable workspace.
     with patch.object(qa,'ROOT',root):
         (root/'templates').mkdir()
@@ -659,6 +844,7 @@ if __name__=='__main__':
     control()
     failure_control()
     requirement_control()
+    transition_control()
     with ThreadingHTTPServer(('127.0.0.1',0),Server) as s,tempfile.TemporaryDirectory() as temp:
         s.url='http://127.0.0.1:'+str(s.server_port)
         s.token='qa_'+secrets.token_urlsafe(24)

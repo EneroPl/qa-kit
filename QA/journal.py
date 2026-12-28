@@ -253,15 +253,16 @@ def units(facts,report):
             if 'systemIndex' in obs:
                 fields['systemIndex']=obs['systemIndex']
             yield fields,obs['status'],raw
-        return
     supplied=md.matrix(facts['checks'])
     projected={row['id']:row for row in report['checks']}
     for key,c in supplied.items():
+        if focused and 'adjacentTo' not in c:
+            continue
         for p in c['cells']:
             cells=projected[key]['cells']
             wire='android' if p=='a17' and p not in cells else p
             yield dict(case=key,platform=p),cells[wire]['status'],None
-    if facts.get('mode')!='supplement':
+    if not focused and facts.get('mode')!='supplement':
         for spec in facts.get('plan',[]):
             key=spec['id']
             for p in spec.get('platforms',facts.get('platforms',[])):
@@ -269,7 +270,20 @@ def units(facts,report):
                     yield dict(case=key,platform=p),'unknown',None
 
 
-def assess(events):
+def observation_window(events,attempt,phase):
+    """One trigger per attempt. A later close/reopen may prove only the final state."""
+    actions=[i for i,e in enumerate(events) if e['kind']=='action' and e.get('attempt',1)==attempt]
+    if not actions:
+        return -1,-1
+    if phase=='transition':
+        boundary=next((i for i in range(actions[0]+1,len(events)) if events[i]['kind']=='action'
+                       or (events[i]['kind']=='observe' and events[i].get('phase','final')=='final'
+                           and events[i].get('attempt',1)==attempt)),len(events))
+        return actions[0],boundary
+    return actions[-1],len(events)
+
+
+def assess(events,*,missing=None):
     """A later snapshot cannot verify a transition. Never join two attempts into a pass."""
     plans={}
     actions={}
@@ -309,19 +323,25 @@ def assess(events):
         reasons.append('есть наблюдения без соответствующей попытки')
     if any(a==last_attempt and k not in plans for a,_,k in gaps):
         reasons.append('пробел в текущей попытке')
+    windows={phase:observation_window(events,last_attempt,phase) for phase in ('transition','final')}
     for effect,(pos,spec) in plans.items():
         cutoff=max([pos,*[n for a,n,k in gaps if a==last_attempt and k in (None,effect)]])
+        action,end=windows[spec.get('phase','final')]
         relevant=[obs for i,obs in observations.get((last_attempt,effect),[])
-                  if i>cutoff and pos<actions.get(last_attempt,-1)<i and
+                  if i>cutoff and pos<action<i<end and
                   obs.get('phase','final')==spec.get('phase','final') and
-                  obs['origin']!='summary' and 'at' in obs and 'at' in spec and
-                  'at' in events[actions[last_attempt]] and events[actions[last_attempt]]['origin']!='summary']
+                  obs.get('source',spec.get('source'))==spec.get('source') and
+                  obs['origin']!='summary' and spec['origin']!='summary' and 'at' in obs and 'at' in spec and
+                  'at' in events[action] and events[action]['origin']!='summary']
+        if not relevant and missing is not None:
+            missing.append(effect)
         if not relevant or relevant[-1]['status']!='pass':
             reasons.append(effect+' — нет подтверждения в нужный момент')
     if failures:
         last_fail=max(i for _,i in failures)
-        if not any(last_fail<i<actions.get(last_attempt,-1) and ev['kind']=='change'
-                   for i,ev in enumerate(events)):
+        if events[last_fail].get('attempt',1)>=last_attempt or not any(
+                last_fail<i<windows['transition'][0] and ev['kind']=='change'
+                for i,ev in enumerate(events)):
             reasons.append('есть необъяснённое отклонение')
     return reasons
 
@@ -359,10 +379,9 @@ def check_failure(events,pos,spec,added,cases):
     need(source and found.get('source',source)==source and
          plan.get('phase','final')==found.get('phase','final'),
          label+' — сверьте источник, признак и момент провала с планом.')
-    action=next((i for i in range(pos-1,plan_pos,-1) if events[i]['kind']=='action'
-                 and events[i].get('attempt',1)==found.get('attempt',1)),None)
-    need(action is not None,
-         label+' — нужна проверка после фиксации ожидания в той же попытке.')
+    action,end=observation_window(events[:pos],found.get('attempt',1),found.get('phase','final'))
+    need(plan_pos<action<pos<=end and all(e['origin']!='summary' and 'at' in e for e in (plan,events[action],found)),
+         label+' — проверьте действие, попытку и момент наблюдения. Переход фиксируется до следующего действия.')
     declared=spec if effect=='main' else next((e for e in md.rows(spec,'effects')
               if e.get('id')==effect and p in e.get('platforms',[p])),None)
     need(declared is not None or 'effects' not in spec,label+' — признак вне исходного плана.')
@@ -432,6 +451,7 @@ def prepare(payload,report,*,base=None):
     links=md.failure_links(report)
     cards={row['id']:row for row in report['issues']}
     planned={spec['id']:spec for spec in md.rows(facts,'plan')}
+    adjacent={row['id']:row['adjacentTo'] for row in md.rows(facts,'checks') if 'adjacentTo' in row}
     cases={key[0] for key in results}
     # Drivers can record their original checks just in time. A later timestamp
     # alone is not proof of a changed requirement.
@@ -453,6 +473,17 @@ def prepare(payload,report,*,base=None):
     for key,(_,status,raw) in results.items():
         case,p,bug,index=key
         events=groups.get(key,[])
+        if case in adjacent:
+            link=adjacent[case]
+            targets=[row for (_,client,item,i),(_,_,row) in results.items()
+                     if item==link['bug'] and client==p and i is not None and i==link.get('systemIndex',i)]
+            need(index is None and len(targets)==1,f'{case}/{p} — сверьте связь с исходной системой.')
+            measured=targets[0].get('system')
+            if measured:
+                need(all(compatible(measured,e['system']) and
+                         ('viewport' not in measured or e['system'].get('viewport',measured['viewport'])==measured['viewport'])
+                         for e in events if 'system' in e),
+                     f'{case}/{p} — другая конфигурация смежной проверки.')
         failures=[i for i,e in enumerate(events) if e['kind']=='observe'
                   and (e.get('status')=='fail' or e.get('status') in md.REOPEN)]
         if not failures:
@@ -498,7 +529,8 @@ def prepare(payload,report,*,base=None):
             complete=False
     for key,(fields,status,raw) in results.items():
         events=groups.get(key,[])
-        reasons=assess(events)
+        missing=[]
+        reasons=assess(events,missing=missing)
         case,p,bug,index=key
         if status=='fail' or status in md.REOPEN:
             need(key in failed_units or (not bug and index is not None and (case,p) in failed_cells),
@@ -506,6 +538,10 @@ def prepare(payload,report,*,base=None):
             if key not in failed_units:
                 # The aggregate cell failed on another device. Preserve this device's own outcome.
                 status='pass' if not reasons else 'unknown'
+            elif missing and not any(e['kind']=='gap' for e in events):
+                record(log,'gap','При подтверждённом дефекте остались непроверенные признаки — '+
+                       ', '.join(missing[:5])+'.',origin='summary',**fields)
+                complete=False
         if status in ('pass','Исправлен'):
             check_effects(planned.get(fields['case'],{}),events,fields['platform'])
             need(not reasons,'Нет оснований для положительного результата '+
@@ -525,6 +561,9 @@ def prepare(payload,report,*,base=None):
         if raw and raw.get('system'):
             fields['system']=history.system(raw['system'])
         text='Итог по представленным фактам.'
+        if case in adjacent:
+            link=adjacent[case]
+            text+=' Смежная проверка для '+identifier(link['bug'])+' — '+safe(link['reason'])
         if key in failed_units:
             text+=' Связанные баги — '+', '.join(sorted(failed_units[key]))+'.'
         if raw and 'attempts' in raw:

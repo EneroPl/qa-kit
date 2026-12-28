@@ -130,6 +130,12 @@ def retest_plan(facts,scope=None):
     import mdreport as md
     cards=md.rows(facts,'issues')
     need(cards,'Нужны исходные карточки выбранных багов.')
+    if 'selectedBugs' in facts:
+        ids=facts['selectedBugs']
+        by_id=keyed(cards,'багов')
+        need(isinstance(ids,list) and ids and all(isinstance(k,str) and k in by_id for k in ids)
+             and len(ids)==len(set(ids)),'Сверьте выбранные ID исходных багов.')
+        cards=[by_id[k] for k in ids]
     targets=[]
     clarify=[]
     selected=facts.get('platforms')

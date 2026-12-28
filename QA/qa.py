@@ -166,6 +166,11 @@ def main(args=None):
     ready.add_argument('--platform',choices=ANDROID_VERSIONS,default='a17')
     ready.add_argument('--timeout',type=int,default=120)
     ready.add_argument('--sdk',type=Path)
+    diff=commands.add_parser('fix-diff',help='Локально сверить исправление с SHA проверяемой сборки')
+    diff.add_argument('--checkout',type=Path,required=True)
+    diff.add_argument('--fix',required=True)
+    diff.add_argument('--tested',required=True)
+    diff.add_argument('--parent',help='SHA родителя для сравнения при слиянии')
     doctor = commands.add_parser('doctor',help='Диагностика без запуска клиента и записи результатов')
     doctor.add_argument('--platforms',default='auto')
     doctor.add_argument('--no-planfix',action='store_true',help=argparse.SUPPRESS)
@@ -200,6 +205,8 @@ def main(args=None):
     import diagnostics
     if a.command=='android-ready':
         print(inline(diagnostics.android_ready(a.emulator,a.platform,a.timeout,a.sdk)))
+    elif a.command=='fix-diff':
+        print(inline(diagnostics.fix_diff(a.checkout,a.fix,a.tested,a.parent)))
     elif a.command=='ios-handoff':
         print(inline(ios_handoff(a)))
     elif a.command in ('coverage','retest-plan','preflight','task-handoff'):

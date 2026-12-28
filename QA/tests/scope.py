@@ -1,7 +1,9 @@
 """Scope, evidence and configuration checks without network or device access."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -22,6 +24,58 @@ def reject(fn,*args):
     except qa.Problem:
         return
     raise AssertionError('Expected rejection')
+
+
+def test_fix_diff():
+    """Use a private repository. The client receives only the two selected commit IDs."""
+    with tempfile.TemporaryDirectory() as folder:
+        path=Path(folder)
+        env={k:v for k,v in os.environ.items() if not k.startswith('GIT_')}
+        def git(*args):
+            return subprocess.check_output(['git','-c','user.name=QA','-c','user.email=qa@example.invalid',
+                '-c','commit.gpgSign=false','-c','core.hooksPath=disabled-hooks',*args],
+                cwd=path,env=env,stderr=subprocess.DEVNULL,text=True).strip()
+        def change(name,body):
+            (path/name).write_text(body+'\n',encoding='utf8')
+            git('add','--',name)
+            git('commit','-qm','fixture')
+            return git('rev-parse','HEAD')
+        git('init','-q','-b','main')
+        before=change('field.txt','old')
+        git('checkout','-qb','patch')
+        fix=change('field.txt','new')
+        git('checkout','-q','main')
+        other=change('other.txt','unrelated')
+        git('merge','--no-ff','-qm','merge','patch')
+        merged=git('rev-parse','HEAD')
+        reverted=change('field.txt','old')
+        (path/'field.txt').write_text('uncommitted',encoding='utf8')
+        with patch.dict(os.environ,env,clear=True):
+            old=diagnostics.fix_diff(path,fix[:10],before)
+            assert old['inHistory'] is False and old['different']==1
+            matched=diagnostics.fix_diff(path,fix,merged)
+            assert matched['inHistory'] is True and matched['different']==0
+            with patch.dict(os.environ,GIT_DIR=str(path/'unrelated')):
+                assert diagnostics.fix_diff(path,fix,merged)==matched
+            assert matched['paths']==[dict(path='field.txt',differs=False)]
+            later=diagnostics.fix_diff(path,fix,reverted)
+            assert later['inHistory'] and later['different']==1
+            reject(diagnostics.fix_diff,path,merged,merged)
+            assert diagnostics.fix_diff(path,merged,merged,other)['paths']==matched['paths']
+            for bad in ['--help','HEAD','0'*40,fix+'^']:
+                reject(diagnostics.fix_diff,path,bad,merged)
+            reject(diagnostics.fix_diff,path,fix,merged,other)
+            reject(diagnostics.fix_diff,path,before,fix)
+            cli=subprocess.check_output([sys.executable,'-B',str(ROOT/'qa.py'),'fix-diff',
+                    '--checkout',folder,'--fix',fix,'--tested',merged],cwd=path)
+            assert json.loads(cli)==matched
+            (path/'.git/shallow').write_text(merged+'\n',encoding='ascii')
+            assert diagnostics.fix_diff(path,fix,merged)['inHistory'] is None
+        assert (path/'field.txt').read_text(encoding='utf8')=='uncommitted'
+    print('OK: local fix diff, unrelated build, merge parent, reverted files, shallow history and no working tree edits')
+
+
+test_fix_diff()
 
 
 with patch.object(diagnostics,'checkout_state',side_effect=AssertionError), \

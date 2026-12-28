@@ -14,6 +14,52 @@ import sys
 from qa import ANDROID, ROOT, inline, need, platform_scope
 
 
+def fix_diff(checkout,fix,tested,parent=None):
+    """Compare local Git objects only. Ancestry is not evidence of a deployed fix."""
+    from qa import Problem
+    need((checkout/'.git').exists(),'Нужна локальная копия проекта с историей Git.')
+    env=dict(os.environ,GIT_NO_LAZY_FETCH='1',GIT_ALLOW_PROTOCOL='',GIT_TERMINAL_PROMPT='0')
+    for name in ('GIT_DIR','GIT_COMMON_DIR','GIT_WORK_TREE','GIT_OBJECT_DIRECTORY','GIT_INDEX_FILE',
+                 'GIT_ALTERNATE_OBJECT_DIRECTORIES','GIT_SHALLOW_FILE'):
+        env.pop(name,None)
+
+    def read(*args,ancestor=False):
+        try:
+            result=subprocess.run(['git','--no-optional-locks','--no-replace-objects',*args],
+                cwd=checkout,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,timeout=12)
+        except (OSError,subprocess.SubprocessError):
+            raise Problem('Git недоступен или проверка превысила время. Укажите ограничение.') from None
+        if ancestor and result.returncode==1:
+            return False
+        need(result.returncode==0,'Не удалось сверить локальную историю. Проверьте SHA и полноту копии.')
+        return True if ancestor else result.stdout.decode('utf8',errors='replace')
+
+    def commit(sha):
+        need(re.fullmatch('[0-9a-fA-F]{7,64}',sha),'Ожидается SHA коммита.')
+        actual=read('rev-parse','--verify',sha+'^{commit}').strip()
+        need(actual.startswith(sha.lower()),'Неоднозначная ревизия. Передайте полный SHA.')
+        return actual
+
+    def changes(base,tip):
+        data=read('diff','--no-ext-diff','--no-textconv','--no-renames','--name-only','-z',base,tip,'--')
+        return set(filter(None,data.split('\0')))
+
+    fix,tested=commit(fix),commit(tested)
+    parents=read('rev-list','--parents','-1',fix).split()[1:]
+    need(parents,'Нет родителя исправления в доступной истории. Проверьте границу клона.')
+    need(parent or len(parents)==1,'Для слияния явно укажите SHA родителя сравнения через --parent.')
+    base=commit(parent) if parent else parents[0]
+    need(base in parents,'Указанный коммит не является родителем исправления.')
+    paths=changes(base,fix)
+    related=read('merge-base','--is-ancestor',fix,tested,ancestor=True)
+    shallow=read('rev-parse','--is-shallow-repository').strip()=='true'
+    different=paths & changes(fix,tested)
+    return dict(fix=fix,parent=base,tested=tested,inHistory=related if related or not shallow else None,
+                files=len(paths),different=len(different),
+                paths=[dict(path=p,differs=p in different) for p in sorted(paths)[:40]])
+
+
 def checkout_state(base):
     state = {'exists': base.is_dir(), 'nodeModules': (base / 'node_modules').is_dir(),
              'vitest': (base / 'node_modules/vitest/vitest.mjs').is_file()}

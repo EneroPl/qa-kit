@@ -407,9 +407,67 @@ def verify_fix(item):
     return status
 
 
+def adjacent_targets(adjacent,selected,issues,latest):
+    """A nearby check may only reuse a measured original bug configuration."""
+    pairs={}
+    for key,check in adjacent.items():
+        link=check['adjacentTo']
+        need(isinstance(link,dict) and link.keys()<={'bug','systemIndex','reason'} and
+             link.get('bug') in selected and has_text(link.get('reason')) and len(link['reason'])<=300 and
+             has_text(check.get('expected')) and check['cells'],
+             key+' — укажите исходный баг, риск изменения, ожидание и клиент смежной проверки.')
+        bug=link['bug']
+        index=link.get('systemIndex')
+        need('systemIndex' not in link or type(index) is int and index>=0,'Проверьте индекс системы '+key+'.')
+        for p,cell in check['cells'].items():
+            matches=[i for i,row in latest[bug].items() if type(i) is int and row['platform']==p
+                     and (index is None or i==index)]
+            need(len(matches)==1,f'{key}/{p} — нужна одна исходная конфигурация выбранного бага.')
+            i=matches[0]
+            need(has_text(cell.get('detail')) and cell['status']!='na',
+                 f'{key}/{p} — укажите наблюдение или ограничение.')
+            target=latest[bug][i]
+            source=issues[bug]['systems'][i]
+            if cell['status'] in ('pass','fail'):
+                need(direct(p,cell) and target['status']!='Заблокирован',
+                     f'{key}/{p} — не подтверждён прогон на исходной конфигурации.')
+                history.confirmed_system(source,target['system'],p,required=True)
+            pairs[key,p]=target['system'] or source
+    return pairs
+
+
+def check_adjacent_issue(key,bug,systems,checks,nearby):
+    """Match every linked failure and every reported device, including shared platform names."""
+    primary=bug['criterion']
+    links=related_checks(bug)
+    need(all(case in checks and 'adjacentTo' in checks[case] for case in links),
+         key+' — смежный дефект не меняет исходный критерий.')
+    required={(case,p) for case,clients in links.items() for p in clients}
+    matched=set()
+    for system in systems:
+        p=history.client_for(system)
+        found=False
+        for case in (primary,*links):
+            pair=case,p
+            if (case!=primary and pair not in required) or pair not in nearby or checks[case]['cells'][p]['status']!='fail':
+                continue
+            try:
+                history.confirmed_system(nearby[pair],system,p,required=True)
+            except qa.Problem:
+                continue
+            matched.add(pair)
+            found=True
+        need(found,key+' — нет смежного провала на этой системе.')
+    need(any(case==primary for case,_ in matched) and required<=matched,
+         key+' — сверьте исходные системы и связи смежных провалов.')
+
+
 def check_targets(facts,checks,issues,latest,scope):
     """Check the final outcome of each selected pair before summarizing shared cells."""
     mode=facts.get('mode')
+    adjacent={k:c for k,c in checks.items() if 'adjacentTo' in c}
+    need(not adjacent or (mode in ('bug','quick') and facts.get('selectedBugs') and facts.get('retests')),
+         'Для смежных проверок укажите selectedBugs и результаты исходного ретеста.')
     if mode not in ('bug','quick'):
         return
     bugs=rows(facts,'issues')
@@ -420,12 +478,20 @@ def check_targets(facts,checks,issues,latest,scope):
         return  # Quick first check, with newly discovered issues.
     selected=facts.get('selectedBugs',list(issues))
     need(isinstance(selected,list) and selected and all(isinstance(k,str) for k in selected)
-         and len(set(selected))==len(selected) and set(selected)==set(issues)
+         and len(set(selected))==len(selected) and set(selected)<=set(issues)
          and (mode!='bug' or len(selected)==1),'Сверьте выбранные ID и режим ретеста.')
+    nearby=adjacent_targets(adjacent,selected,issues,latest)
     pairs={}
     comparisons=set()
     for bug,(key,info) in zip(bugs,issues.items()):
         criterion=bug.get('criterion')
+        if key not in selected:
+            need(criterion in adjacent and not latest[key] and not bug.get('extraPlatforms')
+                 and not bug.get('foundDuringDevelopment'),
+                 key+' — новый баг требует отдельного смежного сценария без записи в retests.')
+            check_adjacent_issue(key,bug,info['systems'],checks,nearby)
+            continue
+        need(criterion not in adjacent,'Исходный критерий нельзя заменить смежной проверкой.')
         need(criterion in checks,'Укажите проверку исходного бага '+key)
         source=bug.get('sourceCheck')
         if source:
@@ -445,7 +511,7 @@ def check_targets(facts,checks,issues,latest,scope):
             if 'systemIndex' not in row and row['status']=='Не проверен':
                 comparisons.add((criterion,row['platform']))
             pairs.setdefault((criterion,row['platform']),[]).append(row['status'])
-    need(set(pairs)=={(k,p) for k,c in checks.items() for p in c['cells']},
+    need(set(pairs)|set(nearby)=={(k,p) for k,c in checks.items() for p in c['cells']},
          'Матрица выходит за выбранные пары бага и клиента или не содержит их.')
     for (key,p),statuses in pairs.items():
         cell=checks[key]['cells'][p]
@@ -549,7 +615,7 @@ def assess_issues(facts,checks,scope,verified,retained=()):
         if evidence:
             info.setdefault('retestEvidence',[]).append(dict(
                 index=sum(r['bug']==key for r in entries),**evidence))
-        latest[key][i if i is not None else p]=entry
+        latest[key][i if i is not None else p]=dict(entry,system=actual)
         entries.append(entry)
 
     check_targets(facts,checks,issues,latest,scope)
@@ -1222,7 +1288,8 @@ def report(payload,platforms=None,*,retained=(),sources=()):
             if group=='issues':
                 need(src.get('confirmed') is not False,'Неподтверждённое наблюдение нельзя публиковать как баг.')
                 item=fields(src,('title','summary','criterion','priority','severity',*DETAILS))
-                focused=facts.get('mode')=='bug' or facts.get('mode')=='quick' and facts.get('retests')
+                focused=(facts.get('mode')=='bug' or facts.get('mode')=='quick' and facts.get('retests')) and (
+                    'selectedBugs' not in facts or key in facts['selectedBugs'])
                 criterion=item.get('criterion')
                 need(focused or criterion not in undefined or (key,criterion) in previous or key in imported,
                      f'{key} — для {criterion} не определено ожидание. Отделите подтверждённое '

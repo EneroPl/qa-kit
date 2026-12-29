@@ -38,18 +38,27 @@ def scope(data,source_ids=None):
     inventory=f.get('audit',{}).get('inventory')
     if inventory is not None and source_ids is not None:
         inventory={k:inventory.get(k) for k in source_ids}
-    return digest([mode_of(data),{k:f.get(k,data.get(k)) for k in ('task','title','release','branch','frontend','backend','platforms')},
+    return digest([mode_of(data),{k:f.get(k,data.get(k)) for k in ('task','title','branch','frontend','backend','platforms')},
                    inventory])
 
 
+def review_facts(f):
+    # Routing is checked separately by QA Bot and journal_io. Keep the actual prior risks.
+    f={k:v for k,v in f.items() if k!='release'}
+    audit=f.get('audit',{})
+    if isinstance(audit.get('history'),dict):
+        f['audit']=dict(audit,history={k:v for k,v in audit['history'].items() if k!='release'})
+    return f
+
+
 def plan_id(data,n):
-    f=facts_of(data)
+    f=review_facts(facts_of(data))
     audit=f.get('audit',{})
     return digest([md.rows(f,'plan')[:n],{k:v for k,v in audit.items() if k not in ('suites','noTests','review')}])
 
 
 def result_id(data):
-    f=facts_of(data)
+    f=review_facts(facts_of(data))
     log=data.get('journal')
     if log:
         # Success-only housekeeping after the review needs no second call to the model.
@@ -69,8 +78,8 @@ def note(value):
     return j.safe(value.strip())
 
 
-def source_rows(items,fields):
-    need(isinstance(items,list) and len(items)<=60,'Нужен список рисков или замечаний.')
+def source_rows(items,fields,limit=60):
+    need(isinstance(items,list) and len(items)<=limit,'Нужен список рисков или замечаний.')
     seen=set()
     for row in items:
         need(isinstance(row,dict) and set(row)==set(fields) and key(row['id']) not in seen,
@@ -107,6 +116,8 @@ def state_of(data):
     need(isinstance(state,dict),'Сверьте supervision.')
     if not state:
         return dict(scope=scope(data),rounds=[])
+    if 'waitMs' in state:
+        milliseconds(state.pop('waitMs'))
     need(set(state)=={'scope','rounds','seal'} and state['seal']==digest([state['scope'],state['rounds']]),
          'Сводка контроля изменена. Повторите сверку с исходными ответами.')
     need(isinstance(state['rounds'],list) and state['rounds'],'Нет исходных ответов проверяющего.')
@@ -151,7 +162,29 @@ def plan_ready(data,state):
     return plan
 
 
-def _transition(data,phase,*,sources=None,readings=None):
+def milliseconds(value):
+    need(type(value) is int and 0<=value<10**11,'Сверьте длительность контроля.')
+    return value
+
+
+def baseline(plan):
+    """Count the tester's own draft before reading the independent risks."""
+    rows=md.rows({'plan':plan},'plan')
+    need(all(isinstance(row.get('platforms'),list) and row['platforms']
+             and all(isinstance(p,str) and p in qa.PLATFORMS for p in row['platforms']) for row in rows),
+         'Сверьте платформы исходного плана.')
+    pairs={(j.identifier(row.get('id')),p) for row in rows for p in row['platforms']}
+    return dict(original=len({cid for cid,_ in pairs}),originalPairs=len(pairs))
+
+
+def response(data,state):
+    turn=state['rounds'][-1]
+    outstanding=list(pending(state,data))
+    return dict(supervision=state,ready=turn['ready'] and not outstanding,pending=outstanding,
+                conflicts=deepcopy(turn.get('conflicts',[])))
+
+
+def _transition(data,phase,*,sources=None,readings=None,conflicts=()):
     """Get a compact request, or bind the independent answer to the exact input just reviewed."""
     f=facts_of(data)
     mode=mode_of(data)
@@ -185,10 +218,20 @@ def _transition(data,phase,*,sources=None,readings=None):
     need(answer.get('independent') is True,'Не подтверждена изоляция. Укажите причину в supervision.unavailable.')
     allowed={'stamp','independent','durationMs'}
     turn=dict(stage=phase,input=snapshot,channel='isolated',sourcesHash=sources)
+    if phase=='plan' and not any(t['stage']=='plan' for t in turns) and 'baseline' in data:
+        counts=data['baseline']
+        need(isinstance(counts,dict) and set(counts)=={'original','originalPairs'}
+             and all(type(v) is int and 0<=v<=300*len(qa.PLATFORMS) for v in counts.values())
+             and counts['original']<=300 and counts['originalPairs']<=len(qa.PLATFORMS)*counts['original'],
+             'Сверьте числа собственного плана.')
+        turn['baseline']=counts
     if evaluation:
+        if (data.get('journal') or {}).get('run'):
+            turn['run']=data['journal']['run']
         turn['readings']=readings
-        if phase=='checkpoint':
-            turn['pairs']=[[c['id'],p] for c in md.rows(f,'checks') for p in c.get('cells',{})]
+        if conflicts:
+            turn['conflicts']=conflicts
+        turn['pairs']=[[c['id'],p] for c in md.rows(f,'checks') for p in c.get('cells',{})]
     if 'durationMs' in answer:
         elapsed=answer['durationMs']
         need(type(elapsed) is int and 0<=elapsed<86400000,'Сверьте длительность этапа контроля.')
@@ -201,7 +244,7 @@ def _transition(data,phase,*,sources=None,readings=None):
     else:
         allowed.update(('findings','resolved'))
         fields=('id','level','scenario','basis','impact','check')
-        new=source_rows(answer.get('findings'),fields+(('case','platform') if evaluation else ()))
+        new=source_rows(answer.get('findings'),fields+(('case','platform') if evaluation else ()),60+len(conflicts))
         if evaluation:
             turn['before']={row['id']:observation(data,row)[1] for row in answer['findings']}
             for row in answer['findings']:
@@ -265,11 +308,12 @@ def _transition(data,phase,*,sources=None,readings=None):
             turn.update(count=n,links=links,rows=digest(md.rows(f,'plan')))
         else:
             turn['issues']=[j.identifier(b['id']) for b in md.rows(f,'issues') if b.get('id')]
-        turn['ready']=phase!='checkpoint' and not pending(dict(rounds=[*turns,turn]),data)
+        turn['pendingCount']=len(pending(dict(rounds=[*turns,turn]),data))
+        turn['ready']=phase!='checkpoint' and not turn['pendingCount']
     need(set(answer)<=allowed,'Передайте только ответ текущего этапа контроля.')
     turns.append(deepcopy(turn))
     state['seal']=digest([state['scope'],turns])
-    return dict(supervision=state,ready=turn['ready'],pending=list(pending(state,data)))
+    return response(data,state)
 
 
 def project(row,keys):
@@ -373,7 +417,8 @@ def review_packet(data,phase):
             ref='O'+str(len(evidence)+1)
             evidence[ref]=dict(case=cid,platform=platform,condition=project(check,'name actions role precondition'),
                                observed=observed,events=events)
-            statuses[ref]=cell.get('status')
+            need(cell.get('status','unknown') in md.STATES,'Сверьте статус наблюдения '+ref+'.')
+            statuses[ref]=cell.get('status','unknown')
     if phase=='result':
         need(all(tuple(pair) in pairs for t in turns for pair in t.get('pairs',[])),
              'В итоговой матрице отсутствуют ранее проверенные сценарии или клиенты.')
@@ -422,6 +467,10 @@ def validate_readings(answer,packet,statuses):
                                        and isinstance(r['id'],str) for r in rows),'Укажите оценки наблюдений.')
     readings={r['id']:r for r in rows}
     need(len(rows)==len(readings) and readings.keys()==statuses.keys(),'Нет отдельной оценки каждой исходной ячейки.')
+    findings=answer.get('findings')
+    need(isinstance(findings,list) and len(findings)<=60,'Нужен список замечаний.')
+    conflicts=[]
+    used=set(packet['usedIds'])|{f['id'] for f in findings}
     for ref,r in readings.items():
         row=packet['observations'][ref]
         grade,quote=r['grade'],r['quote']
@@ -432,24 +481,26 @@ def validate_readings(answer,packet,statuses):
               (quote.strip() and len(quote)<=180 and any(quote in fact and len(quote.strip())>=min(5,len(fact.strip()))
                                                          for fact in facts))),
              'Подтверждение не найдено в наблюдении '+ref+'.')
-        if grade=='pass':
-            need(md.direct(row['platform'],row['observed']),'Косвенная проверка не подтверждает результат '+ref+'.')
         claimed=statuses[ref] if statuses[ref] in ('pass','fail','na') else 'open'
         if grade==claimed:
+            if grade=='pass':
+                need(md.direct(row['platform'],row['observed']),'Косвенная проверка не подтверждает результат '+ref+'.')
             continue
-        # The independent session cannot see the tester's grade. Compare locally after its reply.
-        def matches(finding):
-            return finding.get('case')==row['case'] and finding.get('platform')==row['platform']
-        need(not any(matches(f) and f['id'] in answer.get('resolved',{}) for f in packet['pending']),
-             'Нельзя закрыть замечание при расхождении оценок.')
-        existing=answer['findings']+packet['pending']
-        if not any(matches(f) and f['level']=='required' for f in existing):
-            used=set(packet['usedIds'])|{f['id'] for f in existing}
+        # Both grades stay local. A conflicting closure affects only this case and client.
+        case,platform=row['case'],row['platform']
+        ids=[f['id'] for f in packet['pending']+findings
+             if (f.get('case'),f.get('platform'))==(case,platform) and f['level']!='optional']
+        for fid in ids:
+            answer.get('resolved',{}).pop(fid,None)
+        if not ids:
             fid=next('D'+str(i) for i in range(1,len(used)+2) if 'D'+str(i) not in used)
-            answer['findings'].append(dict(id=fid,level='required',case=row['case'],platform=row['platform'],
+            used.add(fid)
+            ids.append(fid)
+            findings.append(dict(id=fid,level='required',case=case,platform=platform,
                 scenario='Разные оценки одного наблюдения.',basis=quote or 'Нет наблюдения.',
                 impact='Не подтверждён вывод по ячейке.',check='Повторно сверьте применимость условия и наблюдение.'))
-    return {k:v['grade'] for k,v in readings.items()}
+        conflicts.append(dict(ids=ids,case=case,platform=platform,tester=statuses[ref] or 'unknown',supervisor=grade))
+    return {k:v['grade'] for k,v in readings.items()},conflicts
 
 
 def _stage(data,phase,ask):
@@ -461,8 +512,7 @@ def _stage(data,phase,ask):
         if previous['stage']==phase and previous['sourcesHash']==stamps:
             snapshot=plan_id(data,len(packet['plan'])) if phase=='plan' else result_id(data)
             if previous['input']==snapshot:
-                outstanding=list(pending(state,data))
-                return dict(supervision=state,ready=phase!='checkpoint' and not outstanding,pending=outstanding)
+                return response(data,state)
     started=time.monotonic()
     role=(qa.ROOT/'qa-supervisor/SKILL.md').read_text('utf8')
     wire=packet.copy()
@@ -474,6 +524,9 @@ def _stage(data,phase,ask):
         if phase=='checkpoint':
             wire.pop('plan',None)
     answer=deepcopy(ask(role,wire,schema=response_schema(packet)))
+    readings,conflicts=None,[]
+    if phase in ('checkpoint','result'):
+        readings,conflicts=validate_readings(answer,packet,statuses)
     if isinstance(answer.get('resolved'),dict):
         answer['resolved']={k:v for k,v in answer['resolved'].items() if v is not None}
         for decision in answer['resolved'].values():
@@ -484,17 +537,14 @@ def _stage(data,phase,ask):
                                             for k,text in packet['sources'].items()),
                      'Исключение не подтверждено цитатой из соответствующего источника.')
     need(not {'stamp','independent','durationMs'}&answer.keys(),'Отметки проверки выставляет только клиент.')
-    readings=None
     if phase=='blind':
         for risk in answer.get('risks',[]):
             quote=risk.get('basis','')
             need(len(quote.strip())>=8 and any(quote in src for src in packet['sources'].values()),
                  'У риска нет дословного основания в исходных материалах.')
-    elif phase in ('checkpoint','result'):
-        readings=validate_readings(answer,packet,statuses)
     answer.update(stamp=_transition(data,phase)['stamp'],independent=True,
                   durationMs=round((time.monotonic()-started)*1000))
-    return _transition(dict(data,answer=answer),phase,sources=stamps,readings=readings)
+    return _transition(dict(data,answer=answer),phase,sources=stamps,readings=readings,conflicts=conflicts)
 
 
 def mark(log,state):
@@ -513,18 +563,37 @@ def metrics(state,facts):
     findings=[r for t in turns for r in t.get('findings',[])]
     resolved={fid:r for t in turns for fid,r in t.get('resolved',{}).items()}.values()
     plans=[t for t in turns if t['stage']=='plan']
-    first=next(t for t in turns if t['stage']=='result')
+    first=next((t for t in turns if t['stage']=='result'),None)
+    last=turns[-1] if turns else {}
+    pairs={tuple(pair) for t in turns for pair in t.get('pairs',[])}
+    # A repeat is an explicit link for statistics only. Never merge evidence or approvals.
+    rows=md.rows(facts,'checks')
+    originals={c.get('id') for c in rows if not c.get('repeatOf')}
+    aliases={c['id']:c['repeatOf'] for c in rows if c.get('id') and isinstance(c.get('repeatOf'),str)
+             and c['repeatOf'] in originals}
+    distinct={(aliases.get(cid,cid),p) for cid,p in pairs}
+    themes={(aliases.get(r.get('case'),r.get('case')),*(' '.join(r[k].casefold().split()) for k in ('scenario','check')))
+            for r in findings}
     added={i for r in resolved for i in r.get('cases',[])}
     bugs={b['id'] for b in md.rows(facts,'issues') if b.get('id') and b.get('confirmed',True)
           and ({b.get('criterion')}|set(b.get('relatedChecks',{}))) & added}
-    stats=dict(rounds=len(turns),checkpoints=sum(t['stage']=='checkpoint' for t in turns),
-               withdrawn=sum('withdraw' in r for r in resolved),observations=len(turns[-1]['readings']),findings=len(findings),optional=sum(r['level']=='optional' for r in findings),
+    stats=dict(rounds=len(turns),calls=len(turns),rejected=0,checkpoints=sum(t['stage']=='checkpoint' for t in turns),
+               pending=last.get('pendingCount',0),conflicts=sum(len(t.get('conflicts',[])) for t in turns),
+               scenarios=len({cid for cid,_ in distinct}),uniquePairs=len(distinct),repeats=len(pairs)-len(distinct),
+               themes=len(themes),observations=len(pairs),withdrawn=sum('withdraw' in r for r in resolved),
+               findings=len(findings),optional=sum(r['level']=='optional' for r in findings),
                blocked=sum('blocked' in r for r in resolved),
                dismissed=sum('exclude' in r for r in resolved),addressed=sum('cases' in r for r in resolved),
                checked=len(added & {r.get('id') for r in md.rows(facts,'checks')}),
-               linkedBugs=len(bugs),newAfterReview=len(bugs-set(first['issues'])))
+               linkedBugs=len(bugs))
+    if first:
+        stats['newAfterReview']=len(bugs-set(first['issues']))
     if plans:
-        stats.update(initial=plans[0]['count'],approved=plans[-1]['count'])
+        stats.update(initial=plans[0]['count'],**plans[0].get('baseline',{}))
+        if plans[-1]['ready']:
+            stats['approved']=plans[-1]['count']
+    if 'waitMs' in state:
+        stats['waitMs']=milliseconds(state['waitMs'])
     if all('durationMs' in r for r in turns):
         stats['durationMs']=sum(t['durationMs'] for t in turns)
     return stats
@@ -535,6 +604,19 @@ def leave_open(report,coverage):
         report['recap']['decision']='Приёмка остаётся открытой. Аудит не завершён.'
     if coverage is not None and coverage.get('verdict')=='ok':
         coverage.update(verdict='other',gaps=coverage['gaps']+['Независимая проверка не завершена.'])
+
+
+def record_review(trace,turns,stats):
+    for t in turns:
+        for row in t.get('findings',[]):
+            j.record(trace,'scope',' · '.join([t['stage'],*[row[k] for k in
+                     ('id','level','case','platform','scenario','basis','impact','check') if k in row]]),
+                     effect='supervisorFinding',origin='kit')
+        for fid,row in t.get('resolved',{}).items():
+            j.record(trace,'gap' if 'blocked' in row else 'scope',' · '.join([fid,*row.get('cases',[]),
+                     ('Отозвано. '+row['basis']) if 'withdraw' in row else row.get('basis') or row.get('exclude') or row['blocked']]),
+                     effect='supervisorResolution',origin='kit')
+    j.record(trace,'scope',qa.inline(stats),effect='supervisorStats',origin='kit')
 
 
 def enforce(data,report,trace,coverage=None):
@@ -549,19 +631,33 @@ def enforce(data,report,trace,coverage=None):
     if mode=='bug' and state is None and not facts.get('reviewRisk'):
         return None
     need(isinstance(state,dict) and state,'Нет независимой сверки. Выполните qa.py supervisor или укажите недоступность.')
-    if set(state)=={'unavailable'}:
+    if 'unavailable' in state:
+        need(set(state)<={'unavailable','partial','failedMs','waitMs'},'Сверьте незавершённую сессию контроля.')
         reason=note(state['unavailable'])
+        partial=state_of(dict(data,supervision=state.get('partial',{})))
+        need(all(t.get('run') in (None,(data.get('journal') or {}).get('run')) for t in partial['rounds']),
+             'Сводка относится к другому прогону.')
+        stats=metrics(partial,facts)
+        stats['partial']=1
+        if 'failedMs' in state:
+            stats.update(rejected=1,calls=stats['rounds']+1,failedMs=milliseconds(state['failedMs']))
+        if 'waitMs' in state:
+            stats['waitMs']=milliseconds(state['waitMs'])
         if trace is not None:
+            record_review(trace,partial['rounds'],stats)
             j.record(trace,'gap',reason,effect='supervisorUnavailable',origin='kit')
             trace['complete']=False
             j.finish(trace,'0'*32)
         leave_open(report,coverage)
-        return dict(available=False,reason=reason)
+        return dict(available=False,reason=reason,**stats)
     state=state_of(data)
     turns=state['rounds']
     need(turns and turns[-1]['stage']=='result' and turns[-1]['input']==result_id(data),
          'Нет сверки текущей матрицы, карточек и журнала. Повторите result.')
-    need(not pending(state,data),'Открыты замечания супервайзера. Нужна адресная допроверка.')
+    outstanding=pending(state,data)
+    if outstanding:
+        labels=[fid+' ('+r['case']+'/'+r['platform']+')' for fid,r in outstanding.items()]
+        raise qa.Problem('Открыты замечания супервайзера — '+', '.join(labels[:8])+'. Сверьте факты и повторите result.')
     if mode=='full':
         approved=plan_ready(data,state)
         covered={c.get('id') for c in md.rows(facts,'checks') if c.get('cells')}
@@ -573,7 +669,7 @@ def enforce(data,report,trace,coverage=None):
             first=next((i for i,e in enumerate(trace['events']) if e['kind']=='action'),len(trace['events']))
             need(any(e.get('effect')=='supervisorPlan' and e.get('evidence')==mark_id and e['origin']=='kit'
                      for e in trace['events'][:first]),'В журнале нет сверки исходного плана до действий.')
-    stats=metrics(state,facts)
+    stats=metrics(data['supervision'],facts)
     if stats['blocked']:
         leave_open(report,coverage)
         if trace is not None:
@@ -584,16 +680,7 @@ def enforce(data,report,trace,coverage=None):
             label=', '.join(links) if isinstance(links,list) else links
             j.record(trace,'scope',' · '.join((row['id'],row['scenario'],row['basis'],label)),
                      effect='supervisorRisk',origin='kit')
-        for t in turns:
-            for row in t.get('findings',[]):
-                j.record(trace,'scope',' · '.join([t['stage'],*[row[k] for k in
-                         ('id','level','case','platform','scenario','basis','impact','check') if k in row]]),
-                         effect='supervisorFinding',origin='kit')
-            for fid,row in t.get('resolved',{}).items():
-                j.record(trace,'gap' if 'blocked' in row else 'scope',' · '.join([fid,*row.get('cases',[]),
-                         ('Отозвано. '+row['basis']) if 'withdraw' in row else row.get('basis') or row.get('exclude') or row['blocked']]),
-                         effect='supervisorResolution',origin='kit')
-        j.record(trace,'scope',qa.inline(stats),effect='supervisorStats',origin='kit')
+        record_review(trace,turns,stats)
         j.finish(trace,'0'*32)
     return dict(available=True,**stats)
 
@@ -617,6 +704,7 @@ class Review:
         self._closed=False
         self._state=self._materials=self._run=None
         self._seen={}
+        self._wait_ns=self._failed_ms=None
 
     def __enter__(self):
         return self
@@ -647,8 +735,29 @@ class Review:
             need('answer' not in data and 'supervision' not in data,'Состоянием управляет текущая сессия.')
             return self._worker.submit(self._step,deepcopy(data),phase)
 
+    def wait(self,job):
+        """Only count time the coordinator actually spends waiting on a submitted job."""
+        start=time.monotonic_ns()
+        try:
+            result=job.result()
+        finally:
+            self._wait_ns=(self._wait_ns or 0)+(time.monotonic_ns()-start)
+        state=dict(result['supervision'],waitMs=round(self._wait_ns/1_000_000))
+        return dict(result,supervision=state)
+
     def stage(self,data,phase):
-        return self.submit(data,phase).result()
+        return self.wait(self.submit(data,phase))
+
+    def unavailable(self,reason):
+        """Call before leaving the context if the worker really became unavailable."""
+        state=dict(unavailable=note(reason))
+        if self._state:
+            state['partial']=deepcopy(self._state)
+        if self._failed_ms is not None:
+            state['failedMs']=self._failed_ms
+        if self._wait_ns is not None:
+            state['waitMs']=round(self._wait_ns/1_000_000)
+        return state
 
     def _step(self,data,phase):
         need(not self._session.cancelled.is_set(),'Сессия контроля прервана.')
@@ -677,15 +786,22 @@ class Review:
             if changes and not checks:
                 review_packet(data,phase)
                 state=state_of(data)
-                return dict(supervision=state,ready=False,pending=list(pending(state,data)))
+                return response(data,state)
             facts['checks']=checks
+        started=None
+        def ask(*args,**kwargs):
+            nonlocal started
+            started=time.monotonic()
+            return self._session.ask(*args,**kwargs)
         try:
-            result=_stage(data,phase,self._session.ask)
+            result=_stage(data,phase,ask)
+            need(not self._session.cancelled.is_set(),'Сверка была отменена.')
         except Exception:
-            # An invalid reply can still have changed model context. Never continue out of sync.
+            # A failed or invalid reply may have changed model context. Never resume out of sync.
+            if started is not None:
+                self._failed_ms=round((time.monotonic()-started)*1000)
             self._session.abort()
             raise
-        need(not self._session.cancelled.is_set(),'Сверка была отменена.')
         self._run=run or self._run
         self._materials=data['materials']
         self._state=deepcopy(result['supervision'])
@@ -702,7 +818,14 @@ def stream(source,output):
             if request=={'phase':'close'}:
                 return
             need(set(request)=={'phase','data'},'Нужны phase и data.')
-            result=review.stage(request['data'],request['phase'])
+            try:
+                # The subprocess cannot measure the wait of the calling tester.
+                result=review.submit(request['data'],request['phase']).result()
+            except qa.Problem:
+                state=review.unavailable('Сверка прервана. Последний этап не подтверждён.')
+                output.write(qa.inline(dict(ready=False,supervision=state))+'\n')
+                output.flush()
+                raise
             output.write(qa.inline(result)+'\n')
             output.flush()
 

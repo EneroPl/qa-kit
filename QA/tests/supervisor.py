@@ -249,7 +249,9 @@ def background():
         assert len(calls)==5
         stats=s.enforce(dict(payload,supervision=end.result()['supervision']),{},None)
         assert (stats['withdrawn'],stats['checkpoints'],stats['observations'])==(1,2,2)
-        assert review.stage(payload,'result')==end.result() and len(calls)==5
+        repeated=review.stage(payload,'result')
+        assert repeated['supervision'].pop('waitMs')>=0
+        assert repeated==end.result() and len(calls)==5
     reject(review.submit,payload,'result')
     quick=dict(materials=sources,facts=dict(mode='quick',task='901',checks=info['checks']))
     grades=[dict(id='O1',grade='pass',quote='тот же владелец.'),dict(id='O2',grade='pass',quote='Владелец прежний.')]
@@ -277,6 +279,155 @@ def background():
             reject(review.stage,quick,'result')
             assert api.call_count==1
     print('OK: ordered background snapshots, one thread, incremental groups, retraction, final matrix and session loss')
+
+
+def release_metadata():
+    from unittest.mock import patch
+    import isolated
+    task='После переноса дата должна сохраниться.'
+    sources=dict(T=dict(kind='task',text=task))
+    info=dict(mode='full',task='901',branch='canary',frontend='web-42',backend='api-12',platforms=['pc'],
+              audit=dict(inventory=s.diagnostics.source_scan(sources)))
+    data=dict(facts=info)
+    answers=[dict(risks=[dict(id='R1',scenario='Проверка даты.',basis=task)]),
+             dict(links=dict(R1=['C1']),findings=[]),
+             dict(readings=[dict(id='O1',grade='pass',quote='Дата сохранена.')],findings=[])]
+    with patch.object(isolated.Session,'ask',side_effect=answers) as api,s.Review() as review:
+        job=review.submit(dict(data,materials=sources),'blind')
+        info['plan']=[dict(id='C1',action='Сменить дату.',platforms=['pc'])]
+        counts=s.baseline(info['plan'])
+        first=review.wait(job)
+        assert s.metrics(first['supervision'],info)['rounds']==1
+        info['release']='vHIDDEN'
+        plan=review.stage(dict(data,baseline=counts),'plan')
+        assert plan['ready'] and s.metrics(plan['supervision'],info)['originalPairs']==1
+        info['release']='vHIDDEN2'
+        assert review.stage(data,'plan')['supervision']['seal']==plan['supervision']['seal']
+        info['checks']=[dict(id='C1',cells=dict(pc=dict(status='pass',detail='Дата сохранена.')))]
+        data['journal']=j.start('full',task=901,supervision=plan['supervision'])
+        last=review.stage(data,'result')
+        info.pop('release')
+        assert review.stage(data,'result')['ready'] and api.call_count==3
+        assert not any('HIDDEN' in qa.inline(call.args[1]) or 'baseline' in call.args[1] for call in api.call_args_list)
+        ready=dict(data,supervision=last['supervision'])
+        assert s.enforce(ready,{},None)['waitMs']>=0
+        for change in (dict(task='902'),dict(frontend='web-43'),dict(backend='api-13'),dict(branch='stage'),
+                       dict(platforms=['mobile']),dict(audit=dict(inventory={}))):
+            reject(s.enforce,dict(ready,facts=dict(info,**change)),{},None)
+        reject(review.stage,dict(data,journal=dict(data['journal'],run='a'*16)),'result')
+    # Previously selected risk content remains significant. The tracker still checks its routing.
+    import journal_io
+    info['audit']['history']=dict(task='901',release='801',branch='canary',runs=0,open=[])
+    info['release']='801'
+    before=s.plan_id(data,1),s.result_id(data)
+    info['audit']['history']['release']='802'
+    assert before==(s.plan_id(data,1),s.result_id(data))
+    reject(journal_io.verify_risks,info['audit']['history'],info)
+    info['audit']['history']['runs']=1
+    assert before!=(s.plan_id(data,1),s.result_id(data))
+    print('OK: release-independent blind, plan, result and cache, original draft, protected scope and report history')
+
+
+def disagreements():
+    from unittest.mock import patch
+    import isolated
+    src={'T':dict(kind='task',text='Проверить владельца и дату после переноса.')}
+    pairs=[('C1','pc'),('C1','mobile'),('C2','pc')]
+    checks=[dict(id='C1',cells={}),dict(id='C2',cells={})]
+    facts=dict(mode='quick',task='901',checks=checks)
+    data=dict(facts=facts,materials=src)
+    cells=[checks[0]['cells'],checks[0]['cells'],checks[1]['cells']]
+    for table,(_,platform) in zip(cells,pairs):
+        table[platform]=dict(status='pass',method='ui',detail='Дата сохранена.')
+    def reply(grades,findings=(),close=()):
+        return dict(findings=list(findings),readings=[dict(id='O'+str(n),grade=g,quote='Дата сохранена.')
+                    for n,g in enumerate(grades,1)],resolved={fid:dict(cases=[cid],basis='Проверили повторное чтение.')
+                    for fid,cid in close})
+    ok=['pass']*3
+    items=[finding('F'+str(n),case=cid,platform=p) for n,(cid,p) in enumerate(pairs,1)]
+    initial=reply(ok,items)
+    mixed=reply(['pass','fail','pass'],close=[('F1','C1'),('F2','C1'),('F3','C2')])
+    final=reply(ok,close=[('F2','C1')])
+    with patch.object(isolated.Session,'ask',side_effect=[initial,mixed,final]) as api,s.Review() as review:
+        assert review.stage(data,'result')['pending']==['F1','F2','F3']
+        for table,(_,p) in zip(cells,pairs):
+            table[p]['detail']+=' Повторно открыли карточку.'
+        result=review.stage(data,'result')
+        assert result['pending']==['F2'] and not result['ready'] and not review._session.cancelled.is_set()
+        assert result['conflicts']==[dict(ids=['F2'],case='C1',platform='mobile',tester='pass',supervisor='fail')]
+        assert set(result['supervision']['rounds'][-1]['resolved'])=={'F1','F3'}
+        assert s.metrics(result['supervision'],facts)['themes']==2
+        reject(s.enforce,dict(data,supervision=result['supervision']),{},None)
+        again=review.stage(data,'result')
+        assert again['conflicts']==result['conflicts'] and api.call_count==2
+        missing=deepcopy(data)
+        missing['facts']['checks'].pop()
+        reject(s.review_packet,dict(missing,supervision=result['supervision']),'result')
+        cells[1]['mobile']['detail']+=' Прочитана нужная дата и владелец.'
+        corrected=review.stage(data,'result')
+        assert corrected['ready'] and not corrected['pending'] and not corrected['conflicts']
+        packet=api.call_args.args[1]
+        assert [i['id'] for i in packet['pending']]==['F2']
+        assert all(k not in qa.inline(packet) for k in ('"tester"','"conflicts"','"status"','"supervisor"'))
+        stats=s.enforce(dict(data,supervision=corrected['supervision']),{},None)
+        assert (stats['calls'],stats['rejected'],stats['conflicts'],stats['addressed'],stats['pending'])==(3,0,1,3,0)
+        assert api.call_count==3
+    # One pair has two existing objections. A second pair has only an optional suggestion.
+    more=reply(ok,[items[0],finding('F4','significant',case='C1',platform='pc'),
+                   finding('D1','optional',case='C1',platform='mobile')])
+    split=reply(['fail','open','pass'],close=[('F1','C1'),('F4','C1')])
+    with patch.object(isolated.Session,'ask',side_effect=[more,split]),s.Review() as review:
+        review.stage(data,'result')
+        cells[0]['pc']['detail']+=' Сверка после изменения.'
+        result=review.stage(data,'result')
+        assert result['pending']==['F1','F4','D2']
+        assert [x['ids'] for x in result['conflicts']]==[['F1','F4'],['D2']]
+        assert not result['ready'] and not review._session.cancelled.is_set()
+    # Client repetitions count once in the analytical summary, never in the evidence gate.
+    checks[1]['repeatOf']='C1'
+    with patch.object(isolated.Session,'ask',return_value=reply(['pass','pass','open'])),s.Review() as review:
+        result=review.stage(data,'result')
+        stats=s.metrics(result['supervision'],facts)
+        assert (stats['observations'],stats['uniquePairs'],stats['scenarios'],stats['repeats'])==(3,2,1,1)
+        assert result['pending']==['D1'] and result['conflicts'][0]['case']=='C2'
+    print('OK: mixed verdicts, multiple disputes, exact client, private grades, no duplicate calls and same-session recovery')
+
+
+def partial_stats():
+    from unittest.mock import patch
+    from io import BytesIO,StringIO
+    import isolated
+    data=example()
+    task='Проверить действие по заданию.'
+    sources=dict(T=dict(kind='task',text=task),S1=dict(kind='docs',text='Действие сохраняет данные.'),
+                 M=dict(kind='design',text='Форма открыта.'),E=dict(kind='environment',text='Редактор'))
+    payload=dict(facts=data['facts'],materials=sources)
+    blind=dict(risks=[dict(id='R1',scenario='Проверка изменения.',basis=task)])
+    failure=qa.Problem('Тестовый обрыв.')
+    with patch.object(isolated.Session,'ask',side_effect=[blind,failure]) as api,s.Review() as review:
+        review.stage(payload,'blind')
+        reject(review.stage,payload,'plan')
+        assert api.call_count==2 and review._session.cancelled.is_set()
+        data['supervision']=review.unavailable('Связь с проверяющим потеряна.')
+    report,log,stats=evaluate(data)
+    assert not stats['available'] and not log['complete'] and not report['recap']['decision'].startswith('Задача принята.')
+    assert (stats['partial'],stats['calls'],stats['rounds'],stats['rejected'])==(1,2,1,1)
+    assert 'newAfterReview' not in stats and stats['waitMs']>=0 and stats['failedMs']>=0
+    assert s.stats_from(log)['partial']==1
+    raw=qa.inline(log).encode()
+    out=subprocess.run([sys.executable,'-B',str(ROOT/'qa.py'),'supervisor','stats'],input=raw,capture_output=True,check=True)
+    assert json.loads(out.stdout)==s.stats_from(log)
+    bad=deepcopy(data)
+    bad['supervision']['partial']['rounds'].clear()
+    reject(evaluate,bad)
+    lines=[dict(phase=stage,data=payload) for stage in ('blind','plan')]
+    output=StringIO()
+    with patch.object(isolated.Session,'ask',side_effect=[blind,failure]):
+        reject(s.stream,BytesIO(('\n'.join(map(qa.inline,lines))+'\n').encode()),output)
+    last=json.loads(output.getvalue().splitlines()[-1])
+    assert not last['ready'] and 'waitMs' not in last['supervision']
+    assert evaluate(dict(data,supervision=last['supervision']))[2]['rejected']==1
+    print('OK: interrupted control before result, partial private journal, restart and stream fallback')
 
 
 def transport():
@@ -502,6 +653,9 @@ if __name__=='__main__':
     isolation()
     transport()
     background()
+    release_metadata()
+    disagreements()
+    partial_stats()
     checkpoint_controls()
     plan()
     results()
